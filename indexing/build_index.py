@@ -19,16 +19,43 @@ DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 MAX_TRIALS = 500  # start small, raise later
 
-# Matches a line that is only a section heading, such as "Inclusion Criteria:" or
-# "Key Exclusion Criteria", allowing up to three words before the keyword
+# A section heading, with any text that follows it on the same line. Matches
+# "Inclusion Criteria", "Key Exclusion Criteria:", "Inclusion Criteria for Step 1:"
+# and "Inclusion Criteria: age 18 or older", but not "Inclusion/exclusion criteria".
 HEADING = re.compile(
-    r"^\W*(?:[\w/-]+\s+){0,3}?(inclusion|exclusion)(?:\s+criteria)?\s*:?\s*$", re.I
+    r"^\W*(?:(?!(?:and|or|inclusion|exclusion)\b)[\w-]+\s+){0,3}?(inclusion|exclusion)"
+    r"(?:\s+criteria)?(?:\s*$|\s*:+\s*(.*)$"
+    r"|(?<=criteria)\s*(?:[-(]|for\b|at\b|include\b|will\b|assessed\b)[^:.]{0,80}(?::+\s*(.*))?$)",
+    re.I,
 )
+# The same headings in the middle of a paragraph, right after a sentence ends
+INLINE_HEADING = re.compile(r"(?<=[.;)])\s+(?=(?:Inclusion|Exclusion) Criteria\s*:)", re.I)
+
+# Older cancer trials use a fixed template with these headings instead of
+# inclusion/exclusion. Its lines are all requirements the patient must meet
+# ("No prior chemotherapy"), so they count as inclusion criteria.
+TEMPLATE_MARK = "DISEASE CHARACTERISTICS:"
+TEMPLATE_HEADING = re.compile(
+    r"\s*\b((?:DISEASE|PATIENT) CHARACTERISTICS|PRIOR CONCURRENT THERAPY"
+    r"|(?:Age|Sex|Menopausal status|Performance status|Life expectancy|Hematopoietic"
+    r"|Hepatic|Renal|Cardiovascular|Pulmonary|Other|Biologic therapy|Chemotherapy"
+    r"|Endocrine therapy|Radiotherapy|Surgery)(?=:)):?\s*"
+)
+# Template lines that say nothing about eligibility
+FILLER = re.compile(r"(?:not specified|see (?:\w+ ){1,2}(?:characteristics|therapy))\.?", re.I)
 
 def split_criteria(text):
-    """Return (section, criterion) pairs from raw eligibility text."""
+    """Return (section, category, criterion) tuples from raw eligibility text.
+
+    category is the template sub-heading ("Renal", "Age"), or "" if there is none.
+    """
+    is_template = TEMPLATE_MARK in text
     # Criteria that appear before any heading stay "unspecified"
-    section, out = "unspecified", []
+    section, category, out = "inclusion" if is_template else "unspecified", "", []
+    text = INLINE_HEADING.sub("\n\n", text)
+    if is_template:
+        # Put each template heading in its own block
+        text = TEMPLATE_HEADING.sub(r"\n\n\1:\n\n", text)
     # Put a break before each bullet, then split on blank lines
     text = re.sub(r"\n\s*(?=(?:[-*•]|\d+[.)])\s)", "\n\n", text)
     for block in re.split(r"\n\s*\n", text):
@@ -36,15 +63,22 @@ def split_criteria(text):
         line = " ".join(block.split())
         heading = HEADING.match(line)
         if heading:
-            section = heading.group(1).lower()
+            section, category = heading.group(1).lower(), ""
+            line = heading.group(2) or heading.group(3) or ""
+            # "Subjects must:" only introduces the list below it
+            if line.endswith(":"):
+                continue
+        elif is_template and TEMPLATE_HEADING.fullmatch(line):
+            category = line.rstrip(":").capitalize()
             continue
         # Drop the bullet or number, keeping only the criterion text
         line = re.sub(r"^(?:[-*•]|\d+[.)])\s+", "", line)
-        if line:
-            out.append((section, line))
+        # Skip filler and blocks with no letters or digits
+        if re.search(r"\w", line) and not FILLER.fullmatch(line):
+            out.append((section, category, line))
     return out
 
-def make_node(nct_id, title, section, index, text):
+def make_node(nct_id, title, section, category, index, text):
     """Wrap one chunk in a TextNode whose metadata points back to its trial."""
     return TextNode(
         id_=f"{nct_id}-{section}-{index}",
@@ -53,9 +87,10 @@ def make_node(nct_id, title, section, index, text):
             "nct_id": nct_id,
             "title": title,
             "section_type": section,
+            "category": category,
             "criterion_index": index,
         },
-        # Search on the title and text only, not on IDs and labels
+        # Search on the title, category and text only, not on IDs and labels
         excluded_embed_metadata_keys=["nct_id", "section_type", "criterion_index"],
     )
 
@@ -72,9 +107,9 @@ rows = db.execute("""
 nodes = []
 for nct_id, title, condition, summary, eligibility in rows:
     overview = f"Conditions: {condition}\n{' '.join(summary.split())}"
-    nodes.append(make_node(nct_id, title, "summary", 0, overview))
-    for i, (section, text) in enumerate(split_criteria(eligibility)):
-        nodes.append(make_node(nct_id, title, section, i, text))
+    nodes.append(make_node(nct_id, title, "summary", "", 0, overview))
+    for i, (section, category, text) in enumerate(split_criteria(eligibility)):
+        nodes.append(make_node(nct_id, title, section, category, i, text))
 
 # Chunk counts per section; a high "unspecified" count means headings were missed
 print("Trials:", len(rows), "Chunks:", len(nodes))
