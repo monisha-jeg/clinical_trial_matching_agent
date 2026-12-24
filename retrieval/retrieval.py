@@ -1,0 +1,117 @@
+"""Search the trial indexes: BM25, embeddings, hybrid (RRF) and reranking.
+
+Shared by the eval script and, later, the agent. Run indexing/build_index.py first.
+
+  index, retrievers = load_retrievers(depth=1000)
+  hits = retrievers["hybrid"].retrieve("adult with type 2 diabetes")   # chunks
+  trials = rank_trials(hits)                                           # trial IDs
+"""
+from collections.abc import Collection, Sequence
+from pathlib import Path
+
+from llama_index.core import Settings, StorageContext, load_index_from_storage
+from llama_index.core.indices.base import BaseIndex
+from llama_index.core.llms import MockLLM
+from llama_index.core.postprocessor import SentenceTransformerRerank
+from llama_index.core.retrievers import BaseRetriever, QueryFusionRetriever
+from llama_index.core.retrievers.fusion_retriever import FUSION_MODES
+from llama_index.core.schema import BaseNode, NodeWithScore, QueryBundle
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from llama_index.retrievers.bm25 import BM25Retriever
+
+# Build paths from this file's location (repo root is one level above retrieval/)
+# so imports work from any directory
+DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
+
+EMBED_MODEL: str = "BAAI/bge-small-en-v1.5"  # must match the model in build_index.py
+RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L6-v2"
+
+
+class MatchingBM25Retriever(BM25Retriever):
+    """BM25 without the zero-score chunks it pads its results with.
+
+    RRF looks only at ranks, so padding would earn credit without matching anything.
+    """
+
+    def _retrieve(self, query_bundle: QueryBundle) -> list[NodeWithScore]:
+        """Return only the chunks that share at least one word with the query."""
+        matching_hits: list[NodeWithScore] = []
+        for hit in super()._retrieve(query_bundle):
+            if hit.score is not None and hit.score > 0:
+                matching_hits.append(hit)
+        return matching_hits
+
+
+def load_retrievers(depth: int) -> tuple[BaseIndex, dict[str, BaseRetriever]]:
+    """Return (index, {name: retriever}), each retriever fetching up to depth chunks."""
+    Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL)
+    storage = StorageContext.from_defaults(persist_dir=str(DATA_DIR / "vectors"))
+    index = load_index_from_storage(storage)
+    chunk_count = len(index.docstore.docs)
+
+    # Neither retriever can return more chunks than the index holds
+    depth = min(depth, chunk_count)
+    embeddings = index.as_retriever(similarity_top_k=depth)
+
+    # Both indexes must come from the same build, or fusing them makes no sense
+    bm25 = MatchingBM25Retriever.from_persist_dir(str(DATA_DIR / "bm25"))
+    if len(bm25.corpus) != chunk_count:
+        raise SystemExit("The BM25 and embedding indexes differ. Re-run indexing/build_index.py.")
+    bm25.similarity_top_k = depth
+
+    # Reciprocal rank fusion: a chunk scores 1 / (60 + rank) in each list, summed.
+    # It uses ranks because BM25 and embedding scores are on different scales.
+    hybrid = QueryFusionRetriever(
+        [embeddings, bm25],
+        mode=FUSION_MODES.RECIPROCAL_RANK,
+        similarity_top_k=depth,
+        num_queries=1,   # search the query as given, without LLM-written variants
+        llm=MockLLM(),   # never called, but without it LlamaIndex tries to load OpenAI
+        use_async=False,
+    )
+    return index, {"embeddings": embeddings, "bm25": bm25, "hybrid": hybrid}
+
+
+def rank_trials(hits: Sequence[NodeWithScore], skip_sections: Collection[str] = ()) -> list[str]:
+    """Turn ranked chunks into ranked trials, placing each at its best chunk."""
+    ranking: list[str] = []
+    for hit in hits:
+        nct_id = hit.node.metadata["nct_id"]
+        section = hit.node.metadata["section_type"]
+        # Hits are sorted best first, so a trial's first appearance sets its rank
+        if section in skip_sections:
+            continue
+        if nct_id not in ranking:
+            ranking.append(nct_id)
+    return ranking
+
+
+class TrialReranker:
+    """Reorder trials with a cross-encoder, which reads the query and trial together.
+
+    More precise than comparing embeddings in principle, but too slow to run on
+    every trial, so use it only on the top results of a faster search.
+    """
+
+    def __init__(self, index: BaseIndex, top_n: int = 50) -> None:
+        """Load the model and look up each trial's summary chunk."""
+        self.top_n: int = top_n
+        self.model: SentenceTransformerRerank = SentenceTransformerRerank(
+            model=RERANK_MODEL, top_n=top_n, trust_remote_code=False
+        )
+        # Judge trials on title and summary, which beat using the best-matching chunk
+        self.summaries: dict[str, BaseNode] = {}
+        for node in index.docstore.docs.values():
+            if node.metadata["section_type"] == "summary":
+                nct_id = node.metadata["nct_id"]
+                self.summaries[nct_id] = node
+
+    def rerank(self, query: str, ranking: Sequence[str]) -> list[str]:
+        """Return the top_n trials of a ranking in the cross-encoder's order."""
+        # The model replaces these placeholder scores with its own
+        summaries_to_score: list[NodeWithScore] = []
+        for nct_id in ranking[: self.top_n]:
+            summaries_to_score.append(NodeWithScore(node=self.summaries[nct_id], score=0.0))
+
+        reranked_summaries = self.model.postprocess_nodes(summaries_to_score, query_str=query)
+        return rank_trials(reranked_summaries)

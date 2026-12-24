@@ -7,15 +7,19 @@ after downloading another part) updates rows instead of duplicating them.
 import sqlite3
 import zipfile
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from pathlib import Path
 
 import ir_datasets
 
+# One row of the trials table, in column order (all nine columns are text)
+TrialRow = tuple[str, str, str, str, str, str, str, str, str]
+
 # Build paths from this file's location (repo root is one level above indexing/)
 # so the script works from any directory
-DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
 
-db = sqlite3.connect(DATA_DIR / "trials.db")
+db: sqlite3.Connection = sqlite3.connect(DATA_DIR / "trials.db")
 # judgments.label: 0 = not relevant, 1 = excluded, 2 = eligible
 db.executescript("""
 CREATE TABLE IF NOT EXISTS trials (
@@ -41,54 +45,74 @@ CREATE TABLE IF NOT EXISTS judgments (
 );
 """)
 
-def get(root, path):
-    """Return the text at an XML path, or "" if the element is missing."""
-    return (root.findtext(path) or "").strip()
 
-def read_trials(zip_path):
+def get_text(root: ET.Element, path: str) -> str:
+    """Return the text at an XML path, or "" if the element is missing or empty."""
+    text = root.findtext(path)
+    if text is None:
+        return ""
+    return text.strip()
+
+
+def get_conditions(trial: ET.Element) -> str:
+    """Return all of a trial's conditions as one string, separated by semicolons."""
+    conditions: list[str] = []
+    for condition in trial.findall("condition"):
+        conditions.append(condition.text or "")
+    return "; ".join(conditions)
+
+
+def read_trials(zip_path: Path) -> Iterator[TrialRow]:
     """Yield one row per trial XML in the zip, in the trials table's column order."""
-    with zipfile.ZipFile(zip_path) as z:
-        for name in z.namelist():
+    with zipfile.ZipFile(zip_path) as archive:
+        for file_name in archive.namelist():
             # Skip the folder entries in the archive
-            if not name.endswith(".xml"):
+            if not file_name.endswith(".xml"):
                 continue
-            r = ET.fromstring(z.read(name))
+            trial = ET.fromstring(archive.read(file_name))
             yield (
-                get(r, ".//nct_id"),
-                get(r, "brief_title"),
-                "; ".join(c.text or "" for c in r.findall("condition")),
-                get(r, "brief_summary/textblock"),
-                get(r, "detailed_description/textblock"),
-                get(r, "eligibility/criteria/textblock"),
-                get(r, "eligibility/minimum_age"),
-                get(r, "eligibility/maximum_age"),
-                get(r, "eligibility/gender"),
+                get_text(trial, ".//nct_id"),
+                get_text(trial, "brief_title"),
+                get_conditions(trial),
+                get_text(trial, "brief_summary/textblock"),
+                get_text(trial, "detailed_description/textblock"),
+                get_text(trial, "eligibility/criteria/textblock"),
+                get_text(trial, "eligibility/minimum_age"),
+                get_text(trial, "eligibility/maximum_age"),
+                get_text(trial, "eligibility/gender"),
             )
 
-for path in sorted(DATA_DIR.glob("part*.zip")):
-    print("Loading", path)
+
+def count(sql: str) -> int:
+    """Run a COUNT query and return the number."""
+    first_row = db.execute(sql).fetchone()
+    return first_row[0]
+
+
+# Load the trials
+for zip_path in sorted(DATA_DIR.glob("part*.zip")):
+    print("Loading", zip_path)
     # Commit one zip at a time; a failure rolls back only that zip
     with db:
         db.executemany(
             "INSERT OR REPLACE INTO trials VALUES (?,?,?,?,?,?,?,?,?)",
-            read_trials(path),
+            read_trials(zip_path),
         )
 
 # TREC 2021 Clinical Trials track: patient descriptions and expert judgments
-ds = ir_datasets.load("clinicaltrials/2021/trec-ct-2021")
-with db:
-    db.executemany(
-        "INSERT OR REPLACE INTO patients VALUES (?,?)",
-        ((p.query_id, p.text) for p in ds.queries_iter()),
-    )
-    db.executemany(
-        "INSERT OR REPLACE INTO judgments VALUES (?,?,?)",
-        ((q.query_id, q.doc_id, q.relevance) for q in ds.qrels_iter()),
-    )
+dataset: ir_datasets.Dataset = ir_datasets.load("clinicaltrials/2021/trec-ct-2021")
 
-def count(sql):
-    """Run a COUNT query and return the number."""
-    return db.execute(sql).fetchone()[0]
+patient_rows: list[tuple[str, str]] = []
+for patient in dataset.queries_iter():
+    patient_rows.append((patient.query_id, patient.text))
+
+judgment_rows: list[tuple[str, str, int]] = []
+for judgment in dataset.qrels_iter():
+    judgment_rows.append((judgment.query_id, judgment.doc_id, judgment.relevance))
+
+with db:
+    db.executemany("INSERT OR REPLACE INTO patients VALUES (?,?)", patient_rows)
+    db.executemany("INSERT OR REPLACE INTO judgments VALUES (?,?,?)", judgment_rows)
 
 # Sanity checks. Judgments cover the whole corpus, so many will have no matching
 # trial until all parts are loaded.

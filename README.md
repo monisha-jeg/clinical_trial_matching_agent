@@ -8,11 +8,11 @@ verdict (eligible, not eligible, needs info) will cite the criterion it is based
 ## Status
 
 Working so far: loading trials into SQLite, splitting eligibility text into
-individual criteria, and separate keyword (BM25) and embedding search.
+individual criteria, keyword (BM25), embedding and hybrid search with optional
+reranking, and scoring against the TREC judgments (Recall@K, nDCG@10).
 
 Planned:
 
-- Hybrid search with reranking, scored against the TREC judgments (Recall@K, nDCG@10)
 - A LangGraph agent that checks criteria in parallel and pauses for human review
   when patient information is missing
 - An MCP server exposing `search_trials`, `get_trial` and `check_criterion`
@@ -52,7 +52,8 @@ To add more trials, download the other parts as `data/part2.zip` to
 python look_at_data.py                  # optional: print a sample of the raw data
 python indexing/put_data_in_sqlite.py   # 1. load everything into data/trials.db
 python indexing/build_index.py          # 2. build the BM25 and embedding indexes
-python search_trials.py                 # 3. run a sample query against both
+python retrieval/search_trials.py       # 3. run a sample query against both
+python retrieval/eval_retrieval.py      # 4. score retrieval against the TREC judgments
 ```
 
 The scripts find `data/` from their own location, so they work from any directory.
@@ -67,5 +68,8 @@ to index more. The first run downloads the `BAAI/bge-small-en-v1.5` embedding mo
 | `look_at_data.py` | Prints one patient, their judgments and three trials |
 | `indexing/put_data_in_sqlite.py` | Loads the zips and TREC data into SQLite |
 | `indexing/build_index.py` | Splits trials into chunks and builds both indexes |
-| `search_trials.py` | Runs a sample query against both indexes |
+| `retrieval/retrieval.py` | Embedding, BM25 and hybrid search, plus reranking |
+| `retrieval/search_trials.py` | Runs a sample query against both indexes |
+| `retrieval/eval_retrieval.py` | Scores each search method against the TREC judgments |
+| `retrieval/results.csv` | Saved evaluation scores |
 | `data/` | Downloaded zips, the database and the indexes |
