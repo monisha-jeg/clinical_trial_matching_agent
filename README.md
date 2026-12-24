@@ -1,2 +1,71 @@
 # clinical_trial_matching_agent
 Agentic Clinical Trial Matching
+
+Given a patient summary, the goal is to find relevant clinical trials, check each
+eligibility criterion against the patient, and return a ranked shortlist. Every
+verdict (eligible, not eligible, needs info) will cite the criterion it is based on.
+
+## Status
+
+Working so far: loading trials into SQLite, splitting eligibility text into
+individual criteria, and separate keyword (BM25) and embedding search.
+
+Planned:
+
+- Hybrid search with reranking, scored against the TREC judgments (Recall@K, nDCG@10)
+- A LangGraph agent that checks criteria in parallel and pauses for human review
+  when patient information is missing
+- An MCP server exposing `search_trials`, `get_trial` and `check_criterion`
+- Routing simple criteria to a fast model and hard ones to a stronger model
+- Regression tests in CI and a deployed demo
+
+## Data
+
+All data is public and contains no real patient records.
+
+- **Trials:** the ClinicalTrials.gov snapshot from 2021-04-27 used by the TREC
+  Clinical Trials track. It comes in five parts; only part 1 (79,749 trials) is
+  used so far.
+- **Patients and judgments:** 75 patient descriptions and 35,832 expert judgments
+  from TREC 2021, downloaded automatically by `ir_datasets`. Labels are
+  0 = not relevant, 1 = excluded, 2 = eligible.
+
+With only part 1 loaded, 7,748 of the 35,832 judgments have a matching trial.
+
+## Setup
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+mkdir -p data
+curl -L -o data/part1.zip http://www.trec-cds.org/2021_data/ClinicalTrials.2021-04-27.part1.zip
+```
+
+To add more trials, download the other parts as `data/part2.zip` to
+`data/part5.zip` and run steps 1 and 2 below again.
+
+## Usage
+
+```bash
+python look_at_data.py                  # optional: print a sample of the raw data
+python indexing/put_data_in_sqlite.py   # 1. load everything into data/trials.db
+python indexing/build_index.py          # 2. build the BM25 and embedding indexes
+python search_trials.py                 # 3. run a sample query against both
+```
+
+The scripts find `data/` from their own location, so they work from any directory.
+
+`build_index.py` indexes the first 500 judged trials by default. Raise `MAX_TRIALS`
+to index more. The first run downloads the `BAAI/bge-small-en-v1.5` embedding model.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `look_at_data.py` | Prints one patient, their judgments and three trials |
+| `indexing/put_data_in_sqlite.py` | Loads the zips and TREC data into SQLite |
+| `indexing/build_index.py` | Splits trials into chunks and builds both indexes |
+| `search_trials.py` | Runs a sample query against both indexes |
+| `data/` | Downloaded zips, the database and the indexes |

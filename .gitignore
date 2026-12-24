@@ -1,0 +1,13 @@
+# Downloaded trials, the SQLite database and the search indexes (see README)
+/data/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Local secrets
+.env
+
+# macOS
+.DS_Store
