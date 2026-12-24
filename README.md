@@ -39,10 +39,10 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-python indexing/download_data.py --parts 1   # 383 MB
+./download_data.sh 1   # part 1 only, 383 MB
 ```
 
-To get all five parts (1.8 GB), run `python indexing/download_data.py`, then run
+To get all five parts (1.8 GB), run `./download_data.sh`, then run
 steps 1 and 2 below again. Interrupted downloads resume.
 
 ## Usage
@@ -64,8 +64,8 @@ to index more. The first run downloads the `BAAI/bge-small-en-v1.5` embedding mo
 
 | Path | Purpose |
 | --- | --- |
+| `download_data.sh` | Downloads the trial zips |
 | `look_at_data.py` | Prints one patient, their judgments and three trials |
-| `indexing/download_data.py` | Downloads the trial zips |
 | `indexing/put_data_in_sqlite.py` | Loads the zips and TREC data into SQLite |
 | `indexing/build_index.py` | Splits trials into chunks and builds both indexes |
 | `retrieval/retrieval.py` | Embedding, BM25 and hybrid search, plus reranking |
