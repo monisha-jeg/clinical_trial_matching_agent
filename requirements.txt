@@ -16,6 +16,7 @@ colorama==0.4.6
 dataclasses-json==0.6.7
 defusedxml==0.7.1
 Deprecated==3.0.1
+deprecation==2.1.0
 dirtyjson==1.0.8
 filelock==4.7.0
 filetype==1.2.0
@@ -37,10 +38,14 @@ ir_datasets==0.6.3
 Jinja2==3.1.6
 joblib==1.6.0
 kernels==0.19.3
+lance-namespace==0.13.0
+lance-namespace-urllib3-client==0.13.0
+lancedb==0.42.1
 llama-index-core==0.14.26
 llama-index-embeddings-huggingface==0.9.0
 llama-index-instrumentation==0.6.0
 llama-index-retrievers-bm25==0.9.0
+llama-index-vector-stores-lancedb==0.7.1
 llama-index-workflows==2.26.1
 lxml==6.2.1
 lz4==4.4.5
@@ -61,9 +66,11 @@ pandas==3.1.2
 pillow==13.0.0
 platformdirs==4.16.0
 propcache==0.5.4
+pyarrow==27.0.0
 pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.1
+pylance==15.0.0
 PyStemmer==2.2.0.3
 python-dateutil==4.0.0
 PyYAML==6.0.5
@@ -78,6 +85,7 @@ setuptools==84.2.1
 shellingham==1.5.4
 SQLAlchemy==2.1.10
 sympy==1.14.0
+tantivy==0.27.0
 tenacity==9.2.1
 threadpoolctl==3.8.0
 tiktoken==0.14.0

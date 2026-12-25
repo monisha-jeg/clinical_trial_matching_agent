@@ -2,15 +2,14 @@
 
 Shared by the eval script and, later, the agent. Run indexing/build_index.py first.
 
-  index, retrievers = load_retrievers(depth=1000)
+  store, retrievers = load_retrievers(depth=1000)
   hits = retrievers["hybrid"].retrieve("adult with type 2 diabetes")   # chunks
   trials = rank_trials(hits)                                           # trial IDs
 """
 from collections.abc import Collection, Sequence
 from pathlib import Path
 
-from llama_index.core import Settings, StorageContext, load_index_from_storage
-from llama_index.core.indices.base import BaseIndex
+from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.llms import MockLLM
 from llama_index.core.postprocessor import SentenceTransformerRerank
 from llama_index.core.retrievers import BaseRetriever, QueryFusionRetriever
@@ -18,13 +17,17 @@ from llama_index.core.retrievers.fusion_retriever import FUSION_MODES
 from llama_index.core.schema import BaseNode, NodeWithScore, QueryBundle
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.retrievers.bm25 import BM25Retriever
+from llama_index.vector_stores.lancedb import LanceDBVectorStore
 
 # Build paths from this file's location (repo root is one level above retrieval/)
 # so imports work from any directory
 DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
 
 EMBED_MODEL: str = "BAAI/bge-small-en-v1.5"  # must match the model in build_index.py
-RERANK_MODEL: str = "cross-encoder/ms-marco-MiniLM-L6-v2"
+VECTOR_TABLE: str = "chunks"  # must match the name in build_index.py
+# Trained on medical searches. On the 2021 patients it beat ms-marco-MiniLM-L6-v2,
+# which made results worse, and bge-reranker-v2-m3, which is also 4 times slower
+RERANK_MODEL: str = "ncbi/MedCPT-Cross-Encoder"
 
 
 class MatchingBM25Retriever(BM25Retriever):
@@ -42,12 +45,16 @@ class MatchingBM25Retriever(BM25Retriever):
         return matching_hits
 
 
-def load_retrievers(depth: int) -> tuple[BaseIndex, dict[str, BaseRetriever]]:
-    """Return (index, {name: retriever}), each retriever fetching up to depth chunks."""
+def load_retrievers(depth: int) -> tuple[LanceDBVectorStore, dict[str, BaseRetriever]]:
+    """Return (store, {name: retriever}), each retriever fetching up to depth chunks."""
     Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL)
-    storage = StorageContext.from_defaults(persist_dir=str(DATA_DIR / "vectors"))
-    index = load_index_from_storage(storage)
-    chunk_count = len(index.docstore.docs)
+    # LanceDB searches the table on disk instead of loading every embedding first.
+    # "append" mode raises an error if the table is missing.
+    store = LanceDBVectorStore(
+        uri=str(DATA_DIR / "lancedb"), table_name=VECTOR_TABLE, mode="append"
+    )
+    index = VectorStoreIndex.from_vector_store(store)
+    chunk_count = store.table.count_rows()
 
     # Neither retriever can return more chunks than the index holds
     depth = min(depth, chunk_count)
@@ -69,7 +76,7 @@ def load_retrievers(depth: int) -> tuple[BaseIndex, dict[str, BaseRetriever]]:
         llm=MockLLM(),   # never called, but without it LlamaIndex tries to load OpenAI
         use_async=False,
     )
-    return index, {"embeddings": embeddings, "bm25": bm25, "hybrid": hybrid}
+    return store, {"embeddings": embeddings, "bm25": bm25, "hybrid": hybrid}
 
 
 def rank_trials(hits: Sequence[NodeWithScore], skip_sections: Collection[str] = ()) -> list[str]:
@@ -93,7 +100,7 @@ class TrialReranker:
     every trial, so use it only on the top results of a faster search.
     """
 
-    def __init__(self, index: BaseIndex, top_n: int = 50) -> None:
+    def __init__(self, store: LanceDBVectorStore, top_n: int = 50) -> None:
         """Load the model and look up each trial's summary chunk."""
         self.top_n: int = top_n
         self.model: SentenceTransformerRerank = SentenceTransformerRerank(
@@ -101,10 +108,9 @@ class TrialReranker:
         )
         # Judge trials on title and summary, which beat using the best-matching chunk
         self.summaries: dict[str, BaseNode] = {}
-        for node in index.docstore.docs.values():
-            if node.metadata["section_type"] == "summary":
-                nct_id = node.metadata["nct_id"]
-                self.summaries[nct_id] = node
+        for node in store.get_nodes(where="metadata.section_type = 'summary'"):
+            nct_id = node.metadata["nct_id"]
+            self.summaries[nct_id] = node
 
     def rerank(self, query: str, ranking: Sequence[str]) -> list[str]:
         """Return the top_n trials of a ranking in the cross-encoder's order."""

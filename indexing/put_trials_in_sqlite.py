@@ -1,16 +1,18 @@
-"""Load trials, patients and relevance judgments into data/trials.db.
+"""Load the clinical trials from every data/part*.zip into data/trials.db.
 
-Trials come from every data/part*.zip; patients and judgments come from
-ir_datasets. Rows are keyed on their IDs, so re-running the script (for example
-after downloading another part) updates rows instead of duplicating them.
+This takes a few minutes, but only needs to run again after downloading another
+part. Rows are keyed on their IDs, so re-running updates rows instead of
+duplicating them. Run download_data.sh first, and put_patients_in_sqlite.py for
+the patients and judgments.
+
+Usage:
+  python indexing/put_trials_in_sqlite.py
 """
 import sqlite3
 import zipfile
 import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from pathlib import Path
-
-import ir_datasets
 
 # One row of the trials table, in column order (all nine columns are text)
 TrialRow = tuple[str, str, str, str, str, str, str, str, str]
@@ -20,8 +22,7 @@ TrialRow = tuple[str, str, str, str, str, str, str, str, str]
 DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
 
 db: sqlite3.Connection = sqlite3.connect(DATA_DIR / "trials.db")
-# judgments.label: 0 = not relevant, 1 = excluded, 2 = eligible
-db.executescript("""
+db.execute("""
 CREATE TABLE IF NOT EXISTS trials (
   nct_id TEXT PRIMARY KEY,
   brief_title TEXT,
@@ -32,17 +33,7 @@ CREATE TABLE IF NOT EXISTS trials (
   min_age TEXT,
   max_age TEXT,
   sex TEXT
-);
-CREATE TABLE IF NOT EXISTS patients (
-  patient_id TEXT PRIMARY KEY,
-  text TEXT
-);
-CREATE TABLE IF NOT EXISTS judgments (
-  patient_id TEXT,
-  nct_id TEXT,
-  label INTEGER,
-  PRIMARY KEY (patient_id, nct_id)
-);
+)
 """)
 
 
@@ -99,28 +90,8 @@ for zip_path in sorted(DATA_DIR.glob("part*.zip")):
             read_trials(zip_path),
         )
 
-# TREC 2021 Clinical Trials track: patient descriptions and expert judgments
-dataset: ir_datasets.Dataset = ir_datasets.load("clinicaltrials/2021/trec-ct-2021")
-
-patient_rows: list[tuple[str, str]] = []
-for patient in dataset.queries_iter():
-    patient_rows.append((patient.query_id, patient.text))
-
-judgment_rows: list[tuple[str, str, int]] = []
-for judgment in dataset.qrels_iter():
-    judgment_rows.append((judgment.query_id, judgment.doc_id, judgment.relevance))
-
-with db:
-    db.executemany("INSERT OR REPLACE INTO patients VALUES (?,?)", patient_rows)
-    db.executemany("INSERT OR REPLACE INTO judgments VALUES (?,?,?)", judgment_rows)
-
-# Sanity checks. Judgments cover the whole corpus, so many will have no matching
-# trial until all parts are loaded.
+# Sanity checks
 print("Trials:", count("SELECT COUNT(*) FROM trials"))
-print("Patients:", count("SELECT COUNT(*) FROM patients"))
-print("Judgments:", count("SELECT COUNT(*) FROM judgments"))
-print("Judgments whose trial is loaded:",
-      count("SELECT COUNT(*) FROM judgments JOIN trials USING (nct_id)"))
 print("Trials with no eligibility text:",
       count("SELECT COUNT(*) FROM trials WHERE eligibility_criteria = ''"))
 db.close()

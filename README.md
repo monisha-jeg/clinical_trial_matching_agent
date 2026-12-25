@@ -11,6 +11,10 @@ Working so far: loading trials into SQLite, splitting eligibility text into
 individual criteria, keyword (BM25), embedding and hybrid search with optional
 reranking, and scoring against the TREC judgments (Recall@K, nDCG@10).
 
+Best so far on the 2021 patients: embedding search, with the top 50 trials reranked by
+`ncbi/MedCPT-Cross-Encoder` (nDCG@10 0.520, against 0.439 without reranking). The 2022
+patients are kept for a final check.
+
 Planned:
 
 - A LangGraph agent that checks criteria in parallel and pauses for human review
@@ -24,13 +28,12 @@ Planned:
 All data is public and contains no real patient records.
 
 - **Trials:** the ClinicalTrials.gov snapshot from 2021-04-27 used by the TREC
-  Clinical Trials track. It comes in five parts; only part 1 (79,749 trials) is
-  used so far.
-- **Patients and judgments:** 75 patient descriptions and 35,832 expert judgments
-  from TREC 2021, downloaded automatically by `ir_datasets`. Labels are
-  0 = not relevant, 1 = excluded, 2 = eligible.
+  Clinical Trials track. It comes in five parts, 375,580 trials in total.
+- **Patients and judgments:** patient descriptions and expert judgments from TREC
+  2021 (75 patients, 35,832 judgments) and TREC 2022 (50 patients, 35,394
+  judgments). Labels are 0 = not relevant, 1 = excluded, 2 = eligible.
 
-With only part 1 loaded, 7,748 of the 35,832 judgments have a matching trial.
+With all five parts loaded, every judgment has a matching trial.
 
 ## Setup
 
@@ -39,37 +42,54 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-./download_data.sh 1   # part 1 only, 383 MB
+./download_data.sh     # all the data, 1.8 GB
 ```
 
-To get all five parts (1.8 GB), run `./download_data.sh`, then run
-steps 1 and 2 below again. Interrupted downloads resume.
+Interrupted downloads resume if you run it again. For a smaller start, run
+`./download_data.sh 1` to get only the first of the five trial zips (383 MB).
+
+The script also downloads the 2022 patients and judgments. `ir_datasets` downloads the
+2021 ones later, when `put_patients_in_sqlite.py` runs.
 
 ## Usage
 
 ```bash
-python look_at_data.py                  # optional: print a sample of the raw data
-python indexing/put_data_in_sqlite.py   # 1. load everything into data/trials.db
-python indexing/build_index.py          # 2. build the BM25 and embedding indexes
-python retrieval/search_trials.py       # 3. run a sample query against both
-python retrieval/eval_retrieval.py      # 4. score retrieval against the TREC judgments
+python inspect_data.py                     # optional: print a sample of the raw data
+python indexing/put_trials_in_sqlite.py    # 1. load the trials into data/trials.db
+python indexing/put_patients_in_sqlite.py  # 2. add the patients and judgments
+python indexing/build_index.py             # 3. build the BM25 and embedding indexes
+python retrieval/search_trial_demo.py      # 4. run a sample query against both
+python retrieval/eval_retrieval.py         # 5. score retrieval against the TREC judgments
 ```
 
 The scripts find `data/` from their own location, so they work from any directory.
 
-`build_index.py` indexes the first 500 judged trials by default. Raise `MAX_TRIALS`
-to index more. The first run downloads the `BAAI/bge-small-en-v1.5` embedding model.
+`build_index.py` indexes up to `MAX_TRIALS` of the trials that have judgments. With all
+five parts and both years there are 48,714, so set it to 60000 to index them all, which
+takes about an hour. The first run downloads the `BAAI/bge-small-en-v1.5` embedding model.
+
+To add trials later, load them with `put_trials_in_sqlite.py`, then run
+`python indexing/update_index.py`. It compares SQLite with the index and embeds only what
+is new or changed. Add `--dry-run` to see what it would do, or `--all-trials` to include
+trials without judgments.
+
+Embeddings are stored in [LanceDB](https://lancedb.com), which runs inside the script
+and searches from disk, so there is no server to start and no need to load every
+embedding into memory.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `download_data.sh` | Downloads the trial zips |
-| `look_at_data.py` | Prints one patient, their judgments and three trials |
-| `indexing/put_data_in_sqlite.py` | Loads the zips and TREC data into SQLite |
-| `indexing/build_index.py` | Splits trials into chunks and builds both indexes |
+| `download_data.sh` | Downloads the trial zips and the 2022 patients and judgments |
+| `inspect_data.py` | Prints one patient, their judgments and three trials |
+| `indexing/put_trials_in_sqlite.py` | Loads the trial zips into SQLite (slow, run once) |
+| `indexing/put_patients_in_sqlite.py` | Loads the 2021 and 2022 patients and judgments into SQLite |
+| `indexing/chunking.py` | Splits trials into chunks, shared by the next two scripts |
+| `indexing/build_index.py` | Builds both indexes from scratch |
+| `indexing/update_index.py` | Adds new and changed trials to both indexes |
 | `retrieval/retrieval.py` | Embedding, BM25 and hybrid search, plus reranking |
-| `retrieval/search_trials.py` | Runs a sample query against both indexes |
+| `retrieval/search_trial_demo.py` | Runs a sample query against both indexes |
 | `retrieval/eval_retrieval.py` | Scores each search method against the TREC judgments |
 | `retrieval/results.csv` | Saved evaluation scores |
 | `data/` | Downloaded zips, the database and the indexes |

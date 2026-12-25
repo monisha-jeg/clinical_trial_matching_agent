@@ -1,8 +1,8 @@
-"""Score trial retrieval against the TREC 2021 expert judgments.
+"""Score trial retrieval against the TREC 2021 or 2022 expert judgments.
 
 Uses each patient description as a query and compares embedding, keyword (BM25)
-and hybrid search, with and without exclusion criteria, plus hybrid search with
-reranking. Reports:
+and hybrid search, with and without exclusion criteria, plus embedding search
+with reranking. Reports:
 
   Recall@K  share of the patient's eligible trials found in the top K
   nDCG@10   ranking quality of the top 10 (eligible = 2, excluded = 1, else 0)
@@ -14,7 +14,8 @@ eligible trial in the index are scored. Scores from indexes of different sizes
 are therefore not comparable. Run indexing/build_index.py first.
 
 Usage:
-  python retrieval/eval_retrieval.py
+  python retrieval/eval_retrieval.py               # the 75 patients from 2021
+  python retrieval/eval_retrieval.py --year 2022   # the 50 patients from 2022
   python retrieval/eval_retrieval.py --save "what changed"   # append to retrieval/results.csv
 """
 import argparse
@@ -103,13 +104,17 @@ def standard_error(values: Sequence[float]) -> float:
     return stdev(values) / math.sqrt(len(values))
 
 
-def load_judged_patients(indexed_trials: Collection[str]) -> tuple[dict[str, str], dict[str, Labels]]:
-    """Return ({patient_id: text}, {patient_id: labels}) for patients we can score."""
+def load_judged_patients(
+    indexed_trials: Collection[str], year: int
+) -> tuple[dict[str, str], dict[str, Labels]]:
+    """Return ({patient_id: text}, {patient_id: labels}) for one year's patients we can score."""
     # Open read-only so an evaluation can never change the data
     database_uri = (DATA_DIR / "trials.db").as_uri() + "?mode=ro"
     db = sqlite3.connect(database_uri, uri=True)
     judgment_rows = db.execute("SELECT patient_id, nct_id, label FROM judgments").fetchall()
-    patient_rows = db.execute("SELECT patient_id, text FROM patients").fetchall()
+    patient_rows = db.execute(
+        "SELECT patient_id, text FROM patients WHERE year = ?", (year,)
+    ).fetchall()
     db.close()
 
     # Search cannot find a trial that is not indexed, so leave those judgments out
@@ -312,19 +317,24 @@ def main() -> None:
     """Load the indexes, score each search config, and print or save the results."""
     parser = argparse.ArgumentParser(description="Score retrieval against TREC judgments.")
     parser.add_argument("--save", metavar="NOTE", help="append the scores to retrieval/results.csv")
+    parser.add_argument(
+        "--year", type=int, choices=[2021, 2022], default=2021, help="which TREC patients to score"
+    )
     args = parser.parse_args()
 
-    index, retrievers = load_retrievers(CHUNK_DEPTH)
+    store, retrievers = load_retrievers(CHUNK_DEPTH)
 
     # Read the chunk details from the index itself, so the report describes
     # what is actually being searched
     trials: set[str] = set()
     section_counts: Counter[str] = Counter()
-    for chunk in index.docstore.docs.values():
-        trials.add(chunk.metadata["nct_id"])
-        section_counts[chunk.metadata["section_type"]] += 1
+    # Fetch only the two columns needed, as the text and embeddings are large
+    columns = {"nct_id": "metadata.nct_id", "section_type": "metadata.section_type"}
+    for chunk in store.table.search().select(columns).to_list():
+        trials.add(chunk["nct_id"])
+        section_counts[chunk["section_type"]] += 1
 
-    patients, labels = load_judged_patients(trials)
+    patients, labels = load_judged_patients(trials, args.year)
     if len(patients) < 2:
         raise SystemExit("Too few patients have an eligible trial in the index. Index more trials.")
     print_coverage(len(trials), section_counts, labels)
@@ -355,17 +365,18 @@ def main() -> None:
         warn_if_too_short(config, rankings, len(trials))
         scores.append(score_config(config, rankings, labels, times_ms, baseline))
 
-    # 3. Rerank the hybrid results and score them. This only reorders the top
-    # MAX_K trials, so Recall@50 cannot change
-    reranker = TrialReranker(index, top_n=MAX_K)
-    hybrid_rankings = rank_all_patients(all_hits["hybrid"])
-    reranked, rerank_times = rerank_all_patients(reranker, patients, hybrid_rankings)
+    # 3. Rerank the embedding results and score them, as embeddings beat hybrid search
+    # on the 2021 patients. This only reorders the top MAX_K trials, so Recall@50
+    # cannot change
+    reranker = TrialReranker(store, top_n=MAX_K)
+    embedding_rankings = rank_all_patients(all_hits["embeddings"])
+    reranked, rerank_times = rerank_all_patients(reranker, patients, embedding_rankings)
 
     # Reranking runs after the search, so a patient's total time is the sum of both
     total_times: list[float] = []
     for patient_id in patients:
-        total_times.append(all_times["hybrid"][patient_id] + rerank_times[patient_id])
-    scores.append(score_config("hybrid + rerank", reranked, labels, total_times, baseline))
+        total_times.append(all_times["embeddings"][patient_id] + rerank_times[patient_id])
+    scores.append(score_config("embeddings + rerank", reranked, labels, total_times, baseline))
 
     # 4. Report
     print_table(scores, len(trials))
