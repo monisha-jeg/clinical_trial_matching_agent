@@ -8,6 +8,7 @@ and put_patients_in_sqlite.py first.
 Usage:
   python indexing/build_index.py
 """
+import math
 import sqlite3
 from collections import Counter
 from pathlib import Path
@@ -25,7 +26,8 @@ from chunking import TrialText, make_trial_nodes
 # so the script works from any directory
 DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
 
-MAX_TRIALS: int = 40000  # 60000 would cover all 48,714 judged trials
+# Set to a small number for a quick test. Infinity indexes every judged trial
+MAX_TRIALS: float = float("inf")
 VECTOR_TABLE: str = "chunks"  # must match the name in retrieval/retrieval.py
 EMBED_MODEL: str = "BAAI/bge-small-en-v1.5"  # must match the model in retrieval/retrieval.py
 
@@ -57,6 +59,12 @@ def add_embeddings(nodes: list[TextNode], database: lancedb.DBConnection) -> Non
 
 def main() -> None:
     """Chunk up to MAX_TRIALS trials and build both indexes from them."""
+    # SQLite does not accept infinity as a limit, and uses -1 to mean "no limit"
+    if math.isinf(MAX_TRIALS):
+        row_limit = -1
+    else:
+        row_limit = int(MAX_TRIALS)
+
     # Index only trials that have judgments, since only those can be evaluated
     db = sqlite3.connect(DATA_DIR / "trials.db")
     trials: list[TrialText] = db.execute("""
@@ -64,7 +72,7 @@ def main() -> None:
         FROM trials
         WHERE nct_id IN (SELECT nct_id FROM judgments)
         ORDER BY nct_id LIMIT ?
-    """, (MAX_TRIALS,)).fetchall()
+    """, (row_limit,)).fetchall()
     db.close()
 
     nodes: list[TextNode] = []

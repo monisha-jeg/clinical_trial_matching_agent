@@ -2,7 +2,7 @@
 
 Uses each patient description as a query and compares embedding, keyword (BM25)
 and hybrid search, with and without exclusion criteria, plus embedding search
-with reranking. Reports:
+with reranking (also with and without exclusion criteria). Reports:
 
   Recall@K  share of the patient's eligible trials found in the top K
   nDCG@10   ranking quality of the top 10 (eligible = 2, excluded = 1, else 0)
@@ -247,7 +247,7 @@ def print_coverage(
 def print_table(scores: Sequence[ConfigScore], trial_count: int) -> None:
     """Print one line per config. Numbers after the colons are column widths."""
     print(
-        f"{'config':<28}"
+        f"{'config':<30}"
         f"{'Recall@10':>10}"
         f"{'Recall@50':>10}"
         f"{'nDCG@10':>9}"
@@ -262,7 +262,7 @@ def print_table(scores: Sequence[ConfigScore], trial_count: int) -> None:
         else:
             gain = f"{score.gain:+.3f} ± {score.gain_error:.3f}"
         print(
-            f"{score.config:<28}"
+            f"{score.config:<30}"
             f"{score.recall_at_10:>10.3f}"
             f"{score.recall_at_50:>10.3f}"
             f"{score.ndcg_at_10:>9.3f}"
@@ -274,7 +274,7 @@ def print_table(scores: Sequence[ConfigScore], trial_count: int) -> None:
     # Expected recall from picking trials at random, as a floor to compare with
     random_recall_at_10 = min(1, 10 / trial_count)
     random_recall_at_50 = min(1, 50 / trial_count)
-    print(f"{'(random order)':<28}{random_recall_at_10:>10.3f}{random_recall_at_50:>10.3f}")
+    print(f"{'(random order)':<30}{random_recall_at_10:>10.3f}{random_recall_at_50:>10.3f}")
     print("\n± is one standard error. A gain under about two of them may be noise.")
 
 
@@ -367,16 +367,22 @@ def main() -> None:
 
     # 3. Rerank the embedding results and score them, as embeddings beat hybrid search
     # on the 2021 patients. This only reorders the top MAX_K trials, so Recall@50
-    # cannot change
+    # cannot change. Skipping exclusion criteria changes which trials get reranked
     reranker = TrialReranker(store, top_n=MAX_K)
-    embedding_rankings = rank_all_patients(all_hits["embeddings"])
-    reranked, rerank_times = rerank_all_patients(reranker, patients, embedding_rankings)
+    rankings_to_rerank: dict[str, dict[str, list[str]]] = {
+        "embeddings + rerank": rank_all_patients(all_hits["embeddings"]),
+        "embeddings - no excl + rerank": rank_all_patients(
+            all_hits["embeddings"], skip_sections=["exclusion"]
+        ),
+    }
+    for config, rankings in rankings_to_rerank.items():
+        reranked, rerank_times = rerank_all_patients(reranker, patients, rankings)
 
-    # Reranking runs after the search, so a patient's total time is the sum of both
-    total_times: list[float] = []
-    for patient_id in patients:
-        total_times.append(all_times["embeddings"][patient_id] + rerank_times[patient_id])
-    scores.append(score_config("embeddings + rerank", reranked, labels, total_times, baseline))
+        # Reranking runs after the search, so a patient's total time is the sum of both
+        total_times: list[float] = []
+        for patient_id in patients:
+            total_times.append(all_times["embeddings"][patient_id] + rerank_times[patient_id])
+        scores.append(score_config(config, reranked, labels, total_times, baseline))
 
     # 4. Report
     print_table(scores, len(trials))

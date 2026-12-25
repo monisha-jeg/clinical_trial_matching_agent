@@ -11,9 +11,10 @@ Working so far: loading trials into SQLite, splitting eligibility text into
 individual criteria, keyword (BM25), embedding and hybrid search with optional
 reranking, and scoring against the TREC judgments (Recall@K, nDCG@10).
 
-Best so far on the 2021 patients: embedding search, with the top 50 trials reranked by
-`ncbi/MedCPT-Cross-Encoder` (nDCG@10 0.520, against 0.439 without reranking). The 2022
-patients are kept for a final check.
+Best so far on the 2021 patients: embedding search without exclusion criteria, with the
+top 50 trials reranked by `ncbi/MedCPT-Cross-Encoder` (nDCG@10 0.531, against 0.439 for
+embedding search alone). Most of the gain comes from reranking: with exclusion criteria
+included it scores 0.520. The 2022 patients are kept for a final check.
 
 Planned:
 
@@ -64,9 +65,9 @@ python retrieval/eval_retrieval.py         # 5. score retrieval against the TREC
 
 The scripts find `data/` from their own location, so they work from any directory.
 
-`build_index.py` indexes up to `MAX_TRIALS` of the trials that have judgments. With all
-five parts and both years there are 48,714, so set it to 60000 to index them all, which
-takes about an hour. The first run downloads the `BAAI/bge-small-en-v1.5` embedding model.
+`build_index.py` indexes every trial that has judgments. With all five parts and both
+years there are 48,714, which takes about an hour. For a quick test, set `MAX_TRIALS` in
+the script to a small number. The first run downloads the `BAAI/bge-small-en-v1.5` embedding model.
 
 To add trials later, load them with `put_trials_in_sqlite.py`, then run
 `python indexing/update_index.py`. It compares SQLite with the index and embeds only what
