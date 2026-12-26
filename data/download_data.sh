@@ -8,8 +8,8 @@
 # Needs curl and an internet connection.
 #
 # Usage:
-#   ./download_data.sh        # everything
-#   ./download_data.sh 2 3    # only some of the trial zips, plus the 2022 files
+#   ./data/download_data.sh        # everything
+#   ./data/download_data.sh 2 3    # only some of the trial zips, plus the 2022 files
 
 # Stop at the first error, so a failed download is never treated as complete
 set -euo pipefail
@@ -18,9 +18,8 @@ TRIALS_URL="http://www.trec-cds.org/2021_data"
 PATIENTS_2022_URL="https://www.trec-cds.org/topics2022.xml"
 JUDGMENTS_2022_URL="https://trec.nist.gov/data/trials/qrels2022.txt"
 
-# Build the path from this file's location so the script works from any directory
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DATA_DIR="$REPO_DIR/data"
+# Build the path from this file's location (this script lives in data/) so it works from any directory
+DATA_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Download one URL into data/ under the given name, unless it is already there
 download_file() {

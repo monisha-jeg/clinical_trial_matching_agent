@@ -9,8 +9,8 @@ from pathlib import Path
 import ir_datasets
 from ir_datasets.formats import GenericQuery, TrecQrel
 
-# Build paths from this file's location so the script works from any directory
-DATA_DIR: Path = Path(__file__).resolve().parent / "data"
+# Build paths from this file's location (this script lives in data/) so it works from any directory
+DATA_DIR: Path = Path(__file__).resolve().parent
 
 # Patients and judgments come from ir_datasets, which downloads them on first use
 dataset: ir_datasets.Dataset = ir_datasets.load("clinicaltrials/2021/trec-ct-2021")

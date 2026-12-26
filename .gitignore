@@ -1,5 +1,8 @@
-# Downloaded trials, the SQLite database and the search indexes (see README)
-/data/
+# Downloaded trials, the SQLite database and the search indexes (see README),
+# while keeping the data scripts tracked
+/data/*
+!/data/download_data.sh
+!/data/inspect_data.py
 
 # Python
 .venv/

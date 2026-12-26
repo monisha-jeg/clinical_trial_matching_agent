@@ -2,7 +2,7 @@
 
 This takes a few minutes, but only needs to run again after downloading another
 part. Rows are keyed on their IDs, so re-running updates rows instead of
-duplicating them. Run download_data.sh first, and put_patients_in_sqlite.py for
+duplicating them. Run data/download_data.sh first, and put_patients_in_sqlite.py for
 the patients and judgments.
 
 Usage:

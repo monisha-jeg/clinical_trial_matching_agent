@@ -8,21 +8,25 @@ verdict (eligible, not eligible, needs info) will cite the criterion it is based
 ## Status
 
 Working so far: loading trials into SQLite, splitting eligibility text into
-individual criteria, keyword (BM25), embedding and hybrid search with optional
-reranking, and scoring against the TREC judgments (Recall@K, nDCG@10).
+individual criteria, keyword (BM25), embedding and hybrid search with MedCPT
+reranking, a LangGraph matching agent with structured outputs, age/sex filtering,
+parallel per-trial criterion judging and checkpointing, and TREC evaluation
+(P@10, Recall@K, nDCG@10, eligible-above-excluded).
 
-Best so far on the 2021 patients: embedding search without exclusion criteria, with the
-top 50 trials reranked by `ncbi/MedCPT-Cross-Encoder` (nDCG@10 0.531, against 0.439 for
-embedding search alone). Most of the gain comes from reranking: with exclusion criteria
-included it scores 0.520. The 2022 patients are kept for a final check.
+Best so far on the 75 TREC 2021 patients: `agent+filter` (fact extraction,
+planned multi-query embedding search without exclusion criteria, age/sex
+filtering, and MedCPT reranking) reaches **nDCG@10 0.565**, **P@10 0.423**, and
+**Recall@50 0.267**, up from **0.531 / 0.349 / 0.187** for pure retrieval
+(`embeddings - no excl + rerank`) and **0.528 / 0.365 / 0.224** for `agent`
+without the age/sex filter (`+0.036 ± 0.009` nDCG@10 from filtering alone). The
+2022 patients are kept for a final check.
 
 Planned:
 
-- A LangGraph agent that checks criteria in parallel and pauses for human review
-  when patient information is missing
-- An MCP server exposing `search_trials`, `get_trial` and `check_criterion`
-- Routing simple criteria to a fast model and hard ones to a stronger model
-- Regression tests in CI and a deployed demo
+- Human-in-the-loop (HITL) checkpointing when key patient information is missing (`needs_info`)
+- Tiered model routing (fast model for straightforward criteria, frontier model for hard ones)
+- Focused hand-labeled criterion gold set (~50 tricky cases), cost/latency/accuracy ablations, failure-mode write-up, and CI regression tests
+- An MCP server exposing `search_trials`, `get_trial`, and `check_criterion`, plus a containerized web UI demo
 
 ## Data
 
@@ -43,24 +47,32 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-./download_data.sh     # all the data, 1.8 GB
+./data/download_data.sh     # all the data, 1.8 GB
 ```
 
 Interrupted downloads resume if you run it again. For a smaller start, run
-`./download_data.sh 1` to get only the first of the five trial zips (383 MB).
+`./data/download_data.sh 1` to get only the first of the five trial zips (383 MB).
 
 The script also downloads the 2022 patients and judgments. `ir_datasets` downloads the
 2021 ones later, when `put_patients_in_sqlite.py` runs.
 
+For the agent steps, add a Gemini API key in `.env` at the repo root:
+
+```bash
+GOOGLE_API_KEY=your-key
+```
+
 ## Usage
 
 ```bash
-python inspect_data.py                     # optional: print a sample of the raw data
+python data/inspect_data.py                # optional: print a sample of the raw data
 python indexing/put_trials_in_sqlite.py    # 1. load the trials into data/trials.db
 python indexing/put_patients_in_sqlite.py  # 2. add the patients and judgments
 python indexing/build_index.py             # 3. build the BM25 and embedding indexes
-python retrieval/search_trial_demo.py      # 4. run a sample query against both
+python retrieval/trial_search.py           # 4. find trials for a sample patient
 python retrieval/eval_retrieval.py         # 5. score retrieval against the TREC judgments
+python deploy/run_agent.py 2021-2          # 6. run the agent interactively for one patient
+python eval/evaluate.py retrieval agent agent+filter  # 7. evaluate the agent on TREC 2021
 ```
 
 The scripts find `data/` from their own location, so they work from any directory.
@@ -82,15 +94,22 @@ embedding into memory.
 
 | Path | Purpose |
 | --- | --- |
-| `download_data.sh` | Downloads the trial zips and the 2022 patients and judgments |
-| `inspect_data.py` | Prints one patient, their judgments and three trials |
+| `data/download_data.sh` | Downloads the trial zips and the 2022 patients and judgments |
+| `data/inspect_data.py` | Prints one patient, their judgments and three trials |
 | `indexing/put_trials_in_sqlite.py` | Loads the trial zips into SQLite (slow, run once) |
 | `indexing/put_patients_in_sqlite.py` | Loads the 2021 and 2022 patients and judgments into SQLite |
 | `indexing/chunking.py` | Splits trials into chunks, shared by the next two scripts |
 | `indexing/build_index.py` | Builds both indexes from scratch |
 | `indexing/update_index.py` | Adds new and changed trials to both indexes |
 | `retrieval/retrieval.py` | Embedding, BM25 and hybrid search, plus reranking |
-| `retrieval/search_trial_demo.py` | Runs a sample query against both indexes |
+| `retrieval/trial_search.py` | Finds trials for one patient: search, age and sex filter, rerank. Run it for a sample |
 | `retrieval/eval_retrieval.py` | Scores each search method against the TREC judgments |
-| `retrieval/results.csv` | Saved evaluation scores |
-| `data/` | Downloaded zips, the database and the indexes |
+| `retrieval/results.csv` | Saved retrieval evaluation scores |
+| `scoring/metrics.py` | Shared TREC metrics (`P@10`, `Recall@K`, `nDCG@10`, `Elig>Excl`), table printing, and CSV export |
+| `agent/llm.py` | Rate-limited Gemini wrapper with structured JSON schema outputs |
+| `agent/graph.py` | Core LangGraph state machine (fact extraction, query planning, search, parallel criterion judging, ranking) |
+| `eval/evaluate.py` | Scores retrieval, `agent`, `agent+filter`, and `agent+filter+judge` on TREC patients |
+| `eval/saved_answers.py` | Thread-safe SQLite LLM response cache (`data/llm_cache.db`) for repeatable evals |
+| `eval/results.csv` | Saved agent evaluation scores |
+| `deploy/run_agent.py` | Interactive single-patient CLI runner with LangGraph `MemorySaver` checkpointing |
+| `data/` | Downloaded zips, SQLite databases, and search indexes (ignored by git except the two scripts) |

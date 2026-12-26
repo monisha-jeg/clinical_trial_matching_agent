@@ -1,10 +1,10 @@
 """Search the trial indexes: BM25, embeddings, hybrid (RRF) and reranking.
 
-Shared by the eval script and, later, the agent. Run indexing/build_index.py first.
+Shared by the eval script and the agent. Run indexing/build_index.py first.
 
-  store, retrievers = load_retrievers(depth=1000)
-  hits = retrievers["hybrid"].retrieve("adult with type 2 diabetes")   # chunks
-  trials = rank_trials(hits)                                           # trial IDs
+  store, retriever = load_embedding_retriever(depth=1000)
+  hits = retriever.retrieve("adult with type 2 diabetes")   # chunks
+  trials = rank_trials(hits)                                # trial IDs
 """
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -45,8 +45,8 @@ class MatchingBM25Retriever(BM25Retriever):
         return matching_hits
 
 
-def load_retrievers(depth: int) -> tuple[LanceDBVectorStore, dict[str, BaseRetriever]]:
-    """Return (store, {name: retriever}), each retriever fetching up to depth chunks."""
+def load_embedding_retriever(depth: int) -> tuple[LanceDBVectorStore, BaseRetriever]:
+    """Return (store, retriever) for embedding search, fetching up to depth chunks."""
     Settings.embed_model = HuggingFaceEmbedding(model_name=EMBED_MODEL)
     # LanceDB searches the table on disk instead of loading every embedding first.
     # "append" mode raises an error if the table is missing.
@@ -54,21 +54,37 @@ def load_retrievers(depth: int) -> tuple[LanceDBVectorStore, dict[str, BaseRetri
         uri=str(DATA_DIR / "lancedb"), table_name=VECTOR_TABLE, mode="append"
     )
     index = VectorStoreIndex.from_vector_store(store)
-    chunk_count = store.table.count_rows()
 
-    # Neither retriever can return more chunks than the index holds
-    depth = min(depth, chunk_count)
-    embeddings = index.as_retriever(similarity_top_k=depth)
+    # The retriever cannot return more chunks than the index holds
+    depth = min(depth, count_chunks(store))
+    return store, index.as_retriever(similarity_top_k=depth)
 
-    # Both indexes must come from the same build, or fusing them makes no sense
+
+def count_chunks(store: LanceDBVectorStore) -> int:
+    """Return how many chunks the embedding index holds."""
+    # Never None here, because opening a missing table raises an error
+    assert store.table is not None
+    return store.table.count_rows()
+
+
+def load_bm25_retriever(depth: int) -> BM25Retriever:
+    """Return the keyword retriever, fetching up to depth chunks.
+
+    Reads the whole index into memory, so load it only when it is needed.
+    """
     bm25 = MatchingBM25Retriever.from_persist_dir(str(DATA_DIR / "bm25"))
-    if len(bm25.corpus) != chunk_count:
-        raise SystemExit("The BM25 and embedding indexes differ. Re-run indexing/build_index.py.")
-    bm25.similarity_top_k = depth
+    # The retriever cannot return more chunks than the index holds
+    bm25.similarity_top_k = min(depth, len(bm25.corpus))
+    return bm25
 
+
+def make_hybrid_retriever(
+    embeddings: BaseRetriever, bm25: BaseRetriever, depth: int
+) -> QueryFusionRetriever:
+    """Combine embedding and keyword search into one retriever."""
     # Reciprocal rank fusion: a chunk scores 1 / (60 + rank) in each list, summed.
     # It uses ranks because BM25 and embedding scores are on different scales.
-    hybrid = QueryFusionRetriever(
+    return QueryFusionRetriever(
         [embeddings, bm25],
         mode=FUSION_MODES.RECIPROCAL_RANK,
         similarity_top_k=depth,
@@ -76,6 +92,18 @@ def load_retrievers(depth: int) -> tuple[LanceDBVectorStore, dict[str, BaseRetri
         llm=MockLLM(),   # never called, but without it LlamaIndex tries to load OpenAI
         use_async=False,
     )
+
+
+def load_all_retrievers(depth: int) -> tuple[LanceDBVectorStore, dict[str, BaseRetriever]]:
+    """Return (store, {name: retriever}) with every kind of search, to compare them."""
+    store, embeddings = load_embedding_retriever(depth)
+    bm25 = load_bm25_retriever(depth)
+
+    # Both indexes must come from the same build, or fusing them makes no sense
+    if len(bm25.corpus) != count_chunks(store):
+        raise SystemExit("The BM25 and embedding indexes differ. Re-run indexing/build_index.py.")
+
+    hybrid = make_hybrid_retriever(embeddings, bm25, depth)
     return store, {"embeddings": embeddings, "bm25": bm25, "hybrid": hybrid}
 
 
