@@ -17,13 +17,18 @@ with escalation to `gemini-4-hydrogen`), persistent SQLite checkpointing with
 human-in-the-loop (HITL) follow-up questions, a FastAPI web UI, and TREC evaluation
 (P@10, Recall@K, nDCG@10, eligible-above-excluded).
 
-Best so far on the 75 TREC 2021 patients: `agent+filter` (fact extraction,
+Best so far on the 75 TREC 2021 patients: `agent+filter+judge` (fact extraction,
 planned multi-query embedding search without exclusion criteria, age/sex
-filtering, and MedCPT reranking) reaches **nDCG@10 0.565**, **P@10 0.423**, and
-**Recall@50 0.267**, up from **0.531 / 0.349 / 0.187** for pure retrieval
-(`embeddings - no excl + rerank`) and **0.528 / 0.365 / 0.224** for `agent`
-without the age/sex filter (`+0.036 ± 0.009` nDCG@10 from filtering alone). The
-2022 patients are kept for a final check.
+filtering, MedCPT reranking, and parallel per-trial criterion judging with
+`gemini-3.5-flash-lite`) reaches **nDCG@10 0.598**, **P@10 0.475**, **Recall@50
+0.257**, and **Elig>Excl 0.673**—up from **0.556 / 0.409 / 0.257 / 0.532** for
+`agent+filter` (`+0.042 ± 0.013` nDCG@10 and `+0.141` Elig>Excl from criterion
+judging) and **0.531 / 0.349 / 0.187 / 0.534** for pure retrieval. Tiered
+escalation of 6.4% of hard criteria to `gemini-4-hydrogen` (`+route`, measured
+on 66 paired patients) flipped 59.2% of escalated criteria (mostly `needs_info`
+↔ `eligible`) while keeping trial ranking flat (`-0.001 ± 0.005` nDCG@10), so
+`gemini-3.5-flash-lite` remains the cost-effective default for ranking. The 2022
+patients are kept for a final check.
 
 Planned:
 
