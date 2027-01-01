@@ -10,7 +10,8 @@ verdict (eligible, not eligible, needs info) will cite the criterion it is based
 Working so far: loading trials into SQLite, splitting eligibility text into
 individual criteria, keyword (BM25), embedding and hybrid search with MedCPT
 reranking, a LangGraph matching agent with structured outputs, age/sex filtering,
-parallel per-trial criterion judging and checkpointing, and TREC evaluation
+parallel per-trial criterion judging, persistent SQLite checkpointing with
+human-in-the-loop (HITL) follow-up questions, a FastAPI web UI, and TREC evaluation
 (P@10, Recall@K, nDCG@10, eligible-above-excluded).
 
 Best so far on the 75 TREC 2021 patients: `agent+filter` (fact extraction,
@@ -23,10 +24,9 @@ without the age/sex filter (`+0.036 ± 0.009` nDCG@10 from filtering alone). The
 
 Planned:
 
-- Human-in-the-loop (HITL) checkpointing when key patient information is missing (`needs_info`)
 - Tiered model routing (fast model for straightforward criteria, frontier model for hard ones)
 - Focused hand-labeled criterion gold set (~50 tricky cases), cost/latency/accuracy ablations, failure-mode write-up, and CI regression tests
-- An MCP server exposing `search_trials`, `get_trial`, and `check_criterion`, plus a containerized web UI demo
+- An MCP server exposing `search_trials`, `get_trial`, and `check_criterion`, plus containerizing the web UI demo
 
 ## Data
 

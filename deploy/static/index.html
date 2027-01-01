@@ -13,7 +13,7 @@
         <span class="brand-mark" aria-hidden="true">+</span>
         <div>
           <h1>Clinical Trial Matching</h1>
-          <p class="subtitle">Multi-query embedding search · MedCPT reranking · Criterion-level eligibility judging</p>
+          <p class="subtitle">Multi-query embedding search · MedCPT reranking · Criterion judging · HITL follow-up</p>
         </div>
       </div>
       <div class="topbar-meta">
@@ -50,6 +50,11 @@
             <span>Age &amp; sex filter</span>
           </label>
 
+          <label class="checkbox-field">
+            <input id="enable-hitl" type="checkbox" checked />
+            <span>HITL follow-up</span>
+          </label>
+
           <label class="number-field">
             <span>Candidates</span>
             <input id="candidate-count" type="number" min="1" max="50" value="10" />
@@ -65,8 +70,8 @@
           Match Clinical Trials
         </button>
         <p class="hint">
-          Runs fact extraction, query planning, search &amp; rerank, and parallel criterion judging.
-          Set <strong>Judge top = 0</strong> for fast retrieval without per-trial LLM judging.
+          With <strong>HITL follow-up</strong> on, the agent pauses after ranking if top possible
+          trials have missing info—saved to SQLite so you can reply now or days later.
         </p>
       </section>
 
@@ -82,11 +87,11 @@
       </section>
     </aside>
 
-    <!-- Right column: Live pipeline progress, extracted context, and ranked trial cards -->
+    <!-- Right column: Live pipeline progress, HITL panel, context, and ranked trial cards -->
     <section class="results-column">
       <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
-      <!-- Live 5-step pipeline tracker -->
+      <!-- Live 6-step pipeline tracker -->
       <section id="pipeline-card" class="card pipeline-card hidden">
         <div class="pipeline-header">
           <h2>Matching Pipeline</h2>
@@ -113,10 +118,47 @@
             <span class="step-dot"></span>
             <span class="step-label">Rank Shortlist</span>
           </li>
+          <li class="step" data-step="hitl">
+            <span class="step-dot"></span>
+            <span class="step-label" id="hitl-step-label">HITL Follow-up</span>
+          </li>
         </ol>
       </section>
 
-      <!-- Extracted facts and planned search queries -->
+      <!-- Interactive HITL follow-up card (shown whenever a thread is paused on interrupt) -->
+      <section id="hitl-card" class="card hitl-card hidden">
+        <div class="hitl-header">
+          <div>
+            <span class="badge badge-needs_info">Awaiting Clinician Input</span>
+            <h2>Follow-up Questions Needed</h2>
+          </div>
+        </div>
+        <p class="hitl-intro">
+          Top possible trials still have unresolved <code>needs_info</code> criteria. Answer what
+          you know below to re-evaluate only those missing criteria and update the shortlist—or
+          leave this page and resume later from <strong>Saved Runs</strong>.
+        </p>
+        <ol id="hitl-questions-list" class="hitl-questions"></ol>
+
+        <label class="field-label" for="hitl-answer-input">Clinician / patient response</label>
+        <textarea
+          id="hitl-answer-input"
+          class="note-input hitl-textarea"
+          rows="4"
+          placeholder="Example: HbA1c is 8.4%, eGFR is 52 mL/min, no history of hepatitis B/C, not pregnant…"
+        ></textarea>
+
+        <div class="hitl-actions">
+          <button id="hitl-submit-btn" type="button" class="btn-primary hitl-submit">
+            Submit Answer &amp; Re-Evaluate
+          </button>
+          <button id="hitl-skip-btn" type="button" class="btn-secondary">
+            Skip Follow-up
+          </button>
+        </div>
+      </section>
+
+      <!-- Extracted facts, planned queries, and any recorded HITL clarifications -->
       <section id="context-card" class="card context-card hidden">
         <div class="context-grid">
           <div>
@@ -127,6 +169,10 @@
             <h3>Planned Search Queries</h3>
             <div id="queries-list" class="chip-list"></div>
           </div>
+        </div>
+        <div id="clarifications-block" class="clarifications-block hidden">
+          <h3>Clinician Follow-up Responses</h3>
+          <div id="clarifications-list" class="clarifications-list"></div>
         </div>
       </section>
 
@@ -143,9 +189,11 @@
           <span>→</span>
           <span>2. Plan Queries</span>
           <span>→</span>
-          <span>3. Search, Filter &amp; MedCPT Rerank</span>
+          <span>3. Search &amp; Rerank</span>
           <span>→</span>
           <span>4. Judge Criteria</span>
+          <span>→</span>
+          <span>5. HITL Follow-up</span>
         </div>
       </section>
 

@@ -2,8 +2,8 @@
 
 Serves a single-page clinical workstation UI from deploy/static/ and streams
 step-by-step LangGraph execution updates over Server-Sent Events (SSE), while
-persisting runs in data/checkpoints.db via SqliteSaver so past runs can be
-reloaded across restarts (and paused HITL runs can be resumed later).
+persisting runs in data/checkpoints.db via SqliteSaver so paused HITL runs can
+be resumed hours or days later across browser refreshes and server restarts.
 
 Usage:
   python deploy/web_app.py
@@ -22,6 +22,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from langchain_core.runnables import RunnableConfig
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from agent.graph import (
@@ -30,8 +31,9 @@ from agent.graph import (
     PatientFacts,
     RankedTrial,
     build_graph,
+    find_unresolved_possible_trials,
 )
-from deploy.run_agent import CHECKPOINT_DB, open_checkpointer
+from deploy.run_agent import CHECKPOINT_DB, extract_interrupt_questions, open_checkpointer
 from retrieval.models import DATABASE, Trial
 from retrieval.search import CANDIDATE_COUNT
 
@@ -60,6 +62,20 @@ class MatchRequest(BaseModel):
     use_filter: bool = Field(default=True, description="Filter trials by extracted age and sex")
     candidate_count: int = Field(default=CANDIDATE_COUNT, ge=1, le=50)
     judge_count: int = Field(default=CANDIDATE_COUNT, ge=0, le=50)
+    enable_hitl: bool = Field(
+        default=True,
+        description="Pause to ask clinician follow-up questions on needs_info criteria",
+    )
+    max_hitl_rounds: int = Field(default=1, ge=1, le=3)
+
+
+class ResumeRequest(BaseModel):
+    """Human reply submitted to resume a paused HITL thread."""
+
+    answer: str = Field(
+        default="",
+        description="Clinician/patient response to the pending questions, or empty to skip",
+    )
 
 
 class TrialResultItem(BaseModel):
@@ -80,13 +96,17 @@ class TrialResultItem(BaseModel):
 
 
 class MatchResultPayload(BaseModel):
-    """Complete result of a patient matching run, returned on completion or checkpoint load."""
+    """Complete result of a matching run, returned on interrupt, completion, or reload."""
 
     thread_id: str
+    status: str  # "awaiting_input" or "completed"
     patient_note: str
     facts: PatientFacts | None
     queries: list[str]
     trials: list[TrialResultItem]
+    pending_questions: list[str] = Field(default_factory=list)
+    clarifications: list[str] = Field(default_factory=list)
+    hitl_rounds: int = 0
 
 
 class ThreadSummary(BaseModel):
@@ -96,6 +116,7 @@ class ThreadSummary(BaseModel):
     patient_preview: str
     trial_count: int
     possible_count: int
+    awaiting_input: bool = False
 
 
 # ---- Data & Checkpoint Helpers ----
@@ -170,6 +191,7 @@ def load_trial_demographics(
 def build_result_payload(
     thread_id: str,
     state: dict[str, Any],
+    pending_questions: Sequence[str] = (),
     database_path: Path = DATABASE,
 ) -> MatchResultPayload:
     """Convert raw MatchState values into a frontend-ready MatchResultPayload."""
@@ -210,12 +232,19 @@ def build_result_payload(
             )
         )
 
+    questions_list: list[str] = list(pending_questions)
+    run_status: str = "awaiting_input" if questions_list else "completed"
+
     return MatchResultPayload(
         thread_id=thread_id,
+        status=run_status,
         patient_note=state.get("patient_note", ""),
         facts=state.get("facts"),
         queries=state.get("queries", []),
         trials=trial_items,
+        pending_questions=questions_list,
+        clarifications=state.get("clarifications", []),
+        hitl_rounds=state.get("hitl_rounds", 0),
     )
 
 
@@ -250,12 +279,14 @@ def list_saved_threads(checkpoint_db: Path | None = None) -> list[ThreadSummary]
             values: dict[str, Any] = snapshot.values
             ranking: list[RankedTrial] = values.get("ranking", [])
             possible_count: int = sum(1 for item in ranking if item.status == "possible")
+            pending_questions: list[str] = extract_interrupt_questions(snapshot)
             summaries.append(
                 ThreadSummary(
                     thread_id=thread_id,
                     patient_preview=make_preview(values.get("patient_note", ""), max_length=72),
                     trial_count=len(ranking),
                     possible_count=possible_count,
+                    awaiting_input=bool(pending_questions),
                 )
             )
     return summaries
@@ -277,7 +308,13 @@ def load_saved_thread(
         snapshot = graph.get_state(config)
         if not snapshot or not snapshot.values:
             return None
-        return build_result_payload(thread_id, snapshot.values, database_path=database_path)
+        pending_questions: list[str] = extract_interrupt_questions(snapshot)
+        return build_result_payload(
+            thread_id,
+            snapshot.values,
+            pending_questions=pending_questions,
+            database_path=database_path,
+        )
 
 
 def format_sse(event_name: str, payload: dict[str, Any]) -> str:
@@ -292,6 +329,100 @@ def generate_thread_id(requested_id: str | None) -> str:
     timestamp: str = datetime.now().strftime("%Y%m%d-%H%M%S")
     suffix: str = uuid4().hex[:4]
     return f"run-{timestamp}-{suffix}"
+
+
+def stream_graph_run(
+    thread_id: str,
+    graph_input: dict[str, Any] | Command,
+    initial_judge_total: int,
+    effective_judge_count: int,
+) -> Iterator[str]:
+    """Stream LangGraph step updates for either a fresh run or a HITL resume."""
+    yield format_sse("started", {"thread_id": thread_id})
+    try:
+        with open_checkpointer() as checkpointer:
+            graph = build_graph(checkpointer=checkpointer)
+            config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+
+            judged_trials: int = 0
+            total_to_judge: int = initial_judge_total
+
+            for update in graph.stream(graph_input, config=config, stream_mode="updates"):
+                if "extract_facts" in update:
+                    facts: PatientFacts = update["extract_facts"]["facts"]
+                    yield format_sse(
+                        "step",
+                        {"node": "extract_facts", "facts": facts.model_dump()},
+                    )
+                elif "plan_queries" in update:
+                    queries: list[str] = update["plan_queries"]["queries"]
+                    yield format_sse(
+                        "step",
+                        {"node": "plan_queries", "queries": queries},
+                    )
+                elif "search_trials" in update:
+                    candidates: list[Trial] = update["search_trials"]["candidate_trials"]
+                    total_to_judge = sum(
+                        1 for trial in candidates[:effective_judge_count] if trial.criteria
+                    )
+                    judged_trials = 0
+                    yield format_sse(
+                        "step",
+                        {
+                            "node": "search_trials",
+                            "candidate_count": len(candidates),
+                            "total_to_judge": total_to_judge,
+                        },
+                    )
+                elif "judge_criteria" in update:
+                    judged_trials += 1
+                    batch_verdicts: list[CriterionVerdict] = update["judge_criteria"].get(
+                        "verdicts", []
+                    )
+                    nct_id: str = batch_verdicts[0].nct_id if batch_verdicts else ""
+                    yield format_sse(
+                        "step",
+                        {
+                            "node": "judge_criteria",
+                            "judged_count": judged_trials,
+                            "total_to_judge": total_to_judge,
+                            "nct_id": nct_id,
+                        },
+                    )
+                elif "rank_trials" in update:
+                    yield format_sse("step", {"node": "rank_trials"})
+                elif "prepare_questions" in update:
+                    questions: list[str] = update["prepare_questions"].get(
+                        "followup_questions", []
+                    )
+                    yield format_sse(
+                        "step",
+                        {"node": "prepare_questions", "questions": questions},
+                    )
+                elif "ask_human" in update:
+                    judged_trials = 0
+                    yield format_sse(
+                        "step",
+                        {
+                            "node": "ask_human",
+                            "total_to_judge": total_to_judge,
+                        },
+                    )
+
+            # Inspect the saved checkpoint to see if execution paused or finished
+            snapshot = graph.get_state(config)
+            pending_questions: list[str] = extract_interrupt_questions(snapshot)
+            payload: MatchResultPayload = build_result_payload(
+                thread_id,
+                snapshot.values,
+                pending_questions=pending_questions,
+            )
+            if pending_questions:
+                yield format_sse("interrupt", payload.model_dump())
+            else:
+                yield format_sse("complete", payload.model_dump())
+    except Exception as exc:
+        yield format_sse("error", {"message": str(exc)})
 
 
 # ---- FastAPI Application ----
@@ -332,91 +463,75 @@ def get_thread(thread_id: str) -> MatchResultPayload:
     """Return the saved state and trial verdicts for one checkpointed run."""
     payload: MatchResultPayload | None = load_saved_thread(thread_id)
     if payload is None:
-        raise HTTPException(status_code=404, detail=f'No saved run found for thread "{thread_id}".')
+        raise HTTPException(
+            status_code=404,
+            detail=f'No saved run found for thread "{thread_id}".',
+        )
     return payload
 
 
 @app.post("/api/match")
 def match_patient_stream(request: MatchRequest) -> StreamingResponse:
-    """Run the LangGraph matching agent and stream step progress as Server-Sent Events."""
+    """Start a new matching run and stream step progress as Server-Sent Events."""
     thread_id: str = generate_thread_id(request.thread_id)
-    # Cap judge_count so it never exceeds candidate_count
     effective_judge_count: int = min(request.judge_count, request.candidate_count)
     settings: AgentSettings = AgentSettings(
         use_filter=request.use_filter,
         candidate_count=request.candidate_count,
         judge_count=effective_judge_count,
+        enable_hitl=request.enable_hitl,
+        max_hitl_rounds=request.max_hitl_rounds,
+    )
+    inputs: dict[str, Any] = {
+        "patient_note": request.patient_note.strip(),
+        "settings": settings,
+    }
+    return StreamingResponse(
+        stream_graph_run(
+            thread_id=thread_id,
+            graph_input=inputs,
+            initial_judge_total=0,
+            effective_judge_count=effective_judge_count,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
     )
 
-    def event_stream() -> Iterator[str]:
-        """Execute the graph step by step and yield SSE frames for the browser."""
-        yield format_sse("started", {"thread_id": thread_id})
-        try:
-            with open_checkpointer() as checkpointer:
-                graph = build_graph(checkpointer=checkpointer)
-                config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
-                inputs: dict[str, Any] = {
-                    "patient_note": request.patient_note.strip(),
-                    "settings": settings,
-                }
 
-                judged_trials: int = 0
-                total_to_judge: int = 0
-
-                for update in graph.stream(inputs, config=config, stream_mode="updates"):
-                    if "extract_facts" in update:
-                        facts: PatientFacts = update["extract_facts"]["facts"]
-                        yield format_sse(
-                            "step",
-                            {"node": "extract_facts", "facts": facts.model_dump()},
-                        )
-                    elif "plan_queries" in update:
-                        queries: list[str] = update["plan_queries"]["queries"]
-                        yield format_sse(
-                            "step",
-                            {"node": "plan_queries", "queries": queries},
-                        )
-                    elif "search_trials" in update:
-                        candidates: list[Trial] = update["search_trials"]["candidate_trials"]
-                        # Count only candidates that have criteria and fall inside judge_count
-                        total_to_judge = sum(
-                            1 for trial in candidates[:effective_judge_count] if trial.criteria
-                        )
-                        yield format_sse(
-                            "step",
-                            {
-                                "node": "search_trials",
-                                "candidate_count": len(candidates),
-                                "total_to_judge": total_to_judge,
-                            },
-                        )
-                    elif "judge_criteria" in update:
-                        judged_trials += 1
-                        batch_verdicts: list[CriterionVerdict] = update["judge_criteria"].get(
-                            "verdicts", []
-                        )
-                        nct_id: str = batch_verdicts[0].nct_id if batch_verdicts else ""
-                        yield format_sse(
-                            "step",
-                            {
-                                "node": "judge_criteria",
-                                "judged_count": judged_trials,
-                                "total_to_judge": total_to_judge,
-                                "nct_id": nct_id,
-                            },
-                        )
-                    elif "rank_trials" in update:
-                        yield format_sse("step", {"node": "rank_trials"})
-
-                # Read the finalized checkpointed state to build the full response payload
-                snapshot = graph.get_state(config)
-                payload: MatchResultPayload = build_result_payload(thread_id, snapshot.values)
-                yield format_sse("complete", payload.model_dump())
-        except Exception as exc:
-            yield format_sse("error", {"message": str(exc)})
+@app.post("/api/threads/{thread_id}/resume")
+def resume_thread_stream(thread_id: str, request: ResumeRequest) -> StreamingResponse:
+    """Resume a paused HITL thread from data/checkpoints.db with the human's answer."""
+    with open_checkpointer() as checkpointer:
+        graph = build_graph(checkpointer=checkpointer)
+        config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
+        snapshot = graph.get_state(config)
+        if not snapshot or not snapshot.values:
+            raise HTTPException(
+                status_code=404,
+                detail=f'No saved run found for thread "{thread_id}".',
+            )
+        pending_questions: list[str] = extract_interrupt_questions(snapshot)
+        if not pending_questions:
+            raise HTTPException(
+                status_code=400,
+                detail=f'Thread "{thread_id}" is not waiting for follow-up input.',
+            )
+        unresolved_count: int = (
+            len(find_unresolved_possible_trials(snapshot.values))
+            if request.answer.strip()
+            else 0
+        )
 
     return StreamingResponse(
-        event_stream(),
+        stream_graph_run(
+            thread_id=thread_id,
+            graph_input=Command(resume=request.answer.strip()),
+            initial_judge_total=unresolved_count,
+            effective_judge_count=unresolved_count,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

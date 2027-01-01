@@ -21,11 +21,11 @@ from typing import Annotated, Literal, TypedDict
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Send
+from langgraph.types import Send, interrupt
 from pydantic import BaseModel, Field
 
 from agent.llm import BadAnswerError, get_model
-from retrieval.models import Trial
+from retrieval.models import Criterion, Trial
 from retrieval.search import CANDIDATE_COUNT, get_trial_search
 
 
@@ -104,6 +104,16 @@ class RankedTrial(BaseModel):
     needs_info_count: int
 
 
+class FollowUpPlan(BaseModel):
+    """Consolidated clinical follow-up questions to resolve needs_info criteria."""
+
+    questions: list[str] = Field(
+        min_length=1,
+        max_length=5,
+        description="Short, specific, non-redundant questions for a clinician or patient",
+    )
+
+
 # ---- Settings: optional parts of the agent that can be switched on or off ----
 
 @dataclass(frozen=True)
@@ -113,9 +123,31 @@ class AgentSettings:
     use_filter: bool = True  # drop trials whose age or sex limits rule the patient out
     candidate_count: int = CANDIDATE_COUNT  # trials search_trials passes on
     judge_count: int = CANDIDATE_COUNT  # how many of those to judge, best first; 0 for none
+    enable_hitl: bool = False  # pause to ask follow-up questions on needs_info criteria
+    max_hitl_rounds: int = 1  # maximum human follow-up rounds before finalizing
+    hitl_trial_count: int = 5  # top "possible" trials considered when drafting questions
 
 
 # ---- State: the data passed between steps ----
+
+def merge_verdicts(
+    existing: list[CriterionVerdict],
+    incoming: list[CriterionVerdict],
+) -> list[CriterionVerdict]:
+    """Combine verdicts, letting newer verdicts overwrite older ones for the same criterion.
+
+    Used instead of operator.add so HITL re-judging updates needs_info entries in place
+    rather than leaving duplicate verdicts for rank_trials to double-count.
+    """
+    merged: dict[tuple[str, str, str], CriterionVerdict] = {}
+    for verdict in existing:
+        key: tuple[str, str, str] = (verdict.nct_id, verdict.section, verdict.criterion_quote)
+        merged[key] = verdict
+    for verdict in incoming:
+        key = (verdict.nct_id, verdict.section, verdict.criterion_quote)
+        merged[key] = verdict
+    return list(merged.values())
+
 
 class MatchState(TypedDict, total=False):
     """Everything known so far. Only patient_note, and optionally settings, is set at the start."""
@@ -125,9 +157,13 @@ class MatchState(TypedDict, total=False):
     facts: PatientFacts
     queries: list[str]
     candidate_trials: list[Trial]  # best match first, with their criteria
-    # operator.add joins the lists from the parallel judges, instead of keeping only one
-    verdicts: Annotated[list[CriterionVerdict], operator.add]
+    # merge_verdicts joins parallel judges and updates criteria cleanly across HITL rounds
+    verdicts: Annotated[list[CriterionVerdict], merge_verdicts]
     ranking: list[RankedTrial]
+    followup_questions: list[str]  # questions drafted for the current HITL pause
+    clarifications: Annotated[list[str], operator.add]  # Q&A replies supplied by the human
+    last_clarification: str  # latest human reply (empty string means the user skipped)
+    hitl_rounds: int  # how many HITL follow-up rounds have finished
 
 
 class JudgeTask(TypedDict):
@@ -343,10 +379,164 @@ def rank_trials(state: MatchState) -> MatchState:
     return {"ranking": ranking}
 
 
+def format_patient_context(state: MatchState) -> str:
+    """Return the patient note enriched with any follow-up answers provided during HITL."""
+    clarifications: list[str] = state.get("clarifications", [])
+    if not clarifications:
+        return state["patient_note"]
+    joined: str = "\n\n".join(clarifications)
+    return f"{state['patient_note']}\n\nAdditional patient information:\n{joined}"
+
+
+def find_unresolved_possible_trials(state: MatchState) -> list[tuple[Trial, list[Criterion]]]:
+    """Return (trial, needs_info_criteria) for the top possible trials still missing info."""
+    settings: AgentSettings = state.get("settings", AgentSettings())
+    trials_by_id: dict[str, Trial] = {}
+    for trial in state.get("candidate_trials", []):
+        trials_by_id[trial.nct_id] = trial
+
+    # Track which (nct_id, section, quote) entries currently have a needs_info verdict
+    needs_info_keys: set[tuple[str, str, str]] = set()
+    for verdict in state.get("verdicts", []):
+        if verdict.verdict == "needs_info":
+            needs_info_keys.add((verdict.nct_id, verdict.section, verdict.criterion_quote))
+
+    unresolved: list[tuple[Trial, list[Criterion]]] = []
+    possible_seen: int = 0
+    for ranked in state.get("ranking", []):
+        if ranked.status != "possible":
+            continue
+        possible_seen += 1
+        if possible_seen > settings.hitl_trial_count:
+            break
+        if ranked.needs_info_count == 0:
+            continue
+
+        trial: Trial | None = trials_by_id.get(ranked.nct_id)
+        if trial is None:
+            continue
+
+        missing_criteria: list[Criterion] = []
+        for criterion in trial.criteria:
+            key: tuple[str, str, str] = (trial.nct_id, criterion.section, criterion.text)
+            if key in needs_info_keys:
+                missing_criteria.append(criterion)
+        if missing_criteria:
+            unresolved.append((trial, missing_criteria))
+    return unresolved
+
+
+def route_after_ranking(state: MatchState) -> str:
+    """Decide whether to pause for human follow-up questions or finish."""
+    settings: AgentSettings = state.get("settings", AgentSettings())
+    if not settings.enable_hitl:
+        return END
+    if state.get("hitl_rounds", 0) >= settings.max_hitl_rounds:
+        return END
+    if not find_unresolved_possible_trials(state):
+        return END
+    return "prepare_questions"
+
+
+def prepare_questions(state: MatchState) -> MatchState:
+    """Step 6a (LLM): consolidate needs_info criteria into 1-5 concise clinician questions.
+
+    Kept in its own node before ask_human so resuming from a checkpoint does not
+    re-execute this LLM call when LangGraph replays the interrupted node.
+    """
+    unresolved: list[tuple[Trial, list[Criterion]]] = find_unresolved_possible_trials(state)
+    lines: list[str] = []
+    fallback_questions: list[str] = []
+    seen_texts: set[str] = set()
+    for trial, criteria in unresolved:
+        lines.append(f"Trial {trial.nct_id} ({trial.title}):")
+        for criterion in criteria:
+            lines.append(f"  - [{criterion.section}] {criterion.text}")
+            if criterion.text not in seen_texts and len(fallback_questions) < 3:
+                seen_texts.add(criterion.text)
+                fallback_questions.append(
+                    f"Does the patient meet or have info on: {criterion.text}"
+                )
+
+    instructions: str = (
+        "Write 1 to 5 short, direct clinical follow-up questions to ask a clinician or patient\n"
+        "so we can resolve missing eligibility criteria for the top candidate clinical trials.\n"
+        "\n"
+        "- Group and deduplicate overlapping criteria (for example, ask once for HbA1c or eGFR\n"
+        "  even if several trials require it).\n"
+        "- Prioritize the highest-impact clinical facts that could rule trials in or out\n"
+        "  (labs, staging, prior treatments, comorbidities, pregnancy/contraception).\n"
+        "- Skip boilerplate administrative items like 'able to give informed consent'.\n"
+        "- Keep each question concise, plain English, and directly answerable.\n"
+    )
+    content: str = (
+        f"Patient context so far:\n{format_patient_context(state)}\n\n"
+        f"Unresolved needs_info criteria:\n" + "\n".join(lines)
+    )
+
+    try:
+        plan: FollowUpPlan = get_model().ask(instructions, content, FollowUpPlan)
+        questions: list[str] = plan.questions
+    except BadAnswerError as error:
+        print(f"Could not draft follow-up questions: {error}", file=sys.stderr)
+        questions = fallback_questions
+    return {"followup_questions": questions}
+
+
+def ask_human(state: MatchState) -> MatchState:
+    """Step 6b (no LLM): pause execution via interrupt() and record the human's reply."""
+    questions: list[str] = state.get("followup_questions", [])
+    raw_answer: object = interrupt(questions)
+    answer_text: str = str(raw_answer).strip() if raw_answer is not None else ""
+    next_round: int = state.get("hitl_rounds", 0) + 1
+
+    if not answer_text:
+        # User chose to skip follow-up; finish without extra LLM calls
+        return {
+            "last_clarification": "",
+            "hitl_rounds": next_round,
+            "followup_questions": [],
+        }
+
+    questions_block: str = "\n".join(f"- {q}" for q in questions)
+    clarification_entry: str = (
+        f"Follow-up questions:\n{questions_block}\n\n"
+        f"Clinician/patient response:\n{answer_text}"
+    )
+    return {
+        "clarifications": [clarification_entry],
+        "last_clarification": answer_text,
+        "hitl_rounds": next_round,
+        "followup_questions": [],
+    }
+
+
+def send_unresolved_trials_to_judges(state: MatchState) -> list[Send] | str:
+    """After a human reply, re-judge ONLY the unresolved needs_info criteria of top trials."""
+    if not state.get("last_clarification"):
+        return END
+
+    enriched_note: str = format_patient_context(state)
+    tasks: list[Send] = []
+    for trial, missing_criteria in find_unresolved_possible_trials(state):
+        slim_trial: Trial = Trial(
+            nct_id=trial.nct_id,
+            title=trial.title,
+            summary=trial.summary,
+            criteria=missing_criteria,
+        )
+        task: JudgeTask = {"patient_note": enriched_note, "trial": slim_trial}
+        tasks.append(Send("judge_criteria", task))
+
+    if not tasks:
+        return END
+    return tasks
+
+
 # ---- Graph: the order the steps run in ----
 
 def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
-    """Connect the five steps, with one parallel judge_criteria per trial.
+    """Connect the matching steps, with parallel judge_criteria and optional HITL follow-up.
 
     Pass a checkpointer (such as SqliteSaver) to save state after each step so a
     run can be inspected or paused and resumed later. Leave it None for stateless
@@ -360,6 +550,8 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     # This step gets a JudgeTask from its Send, not the shared state
     graph.add_node("judge_criteria", judge_criteria, input_schema=JudgeTask)
     graph.add_node("rank_trials", rank_trials)
+    graph.add_node("prepare_questions", prepare_questions)
+    graph.add_node("ask_human", ask_human)
 
     graph.add_edge(START, "extract_facts")
     graph.add_edge("extract_facts", "plan_queries")
@@ -368,10 +560,16 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     graph.add_conditional_edges(
         "search_trials", send_trials_to_judges, ["judge_criteria", "rank_trials"]
     )
-    # A search-again loop would go here: a conditional edge from judge_criteria
-    # back to plan_queries when too few trials fit, with a limit on the rounds
     graph.add_edge("judge_criteria", "rank_trials")
-    graph.add_edge("rank_trials", END)
+    # When HITL is enabled and top possible trials still need info, draft questions and pause
+    graph.add_conditional_edges(
+        "rank_trials", route_after_ranking, ["prepare_questions", END]
+    )
+    graph.add_edge("prepare_questions", "ask_human")
+    # After the human answers, re-judge only the unresolved criteria and re-rank
+    graph.add_conditional_edges(
+        "ask_human", send_unresolved_trials_to_judges, ["judge_criteria", END]
+    )
 
     return graph.compile(checkpointer=checkpointer)
 

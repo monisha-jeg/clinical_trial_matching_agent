@@ -1,5 +1,6 @@
 // Frontend controller for the Clinical Trial Matching Agent web UI.
-// Talks to deploy/web_app.py via fetch() and reads live SSE updates during matching runs.
+// Talks to deploy/web_app.py via fetch(), streams live SSE updates, and supports
+// persistent human-in-the-loop (HITL) follow-up questions backed by SqliteSaver.
 
 const state = {
   samples: [],
@@ -13,6 +14,7 @@ const state = {
 const sampleSelect = document.getElementById("sample-select");
 const patientNoteInput = document.getElementById("patient-note");
 const useFilterInput = document.getElementById("use-filter");
+const enableHitlInput = document.getElementById("enable-hitl");
 const candidateCountInput = document.getElementById("candidate-count");
 const judgeCountInput = document.getElementById("judge-count");
 const matchBtn = document.getElementById("match-btn");
@@ -24,15 +26,22 @@ const errorBanner = document.getElementById("error-banner");
 const pipelineCard = document.getElementById("pipeline-card");
 const pipelineStatusText = document.getElementById("pipeline-status-text");
 const judgeStepLabel = document.getElementById("judge-step-label");
+const hitlStepLabel = document.getElementById("hitl-step-label");
+const hitlCard = document.getElementById("hitl-card");
+const hitlQuestionsList = document.getElementById("hitl-questions-list");
+const hitlAnswerInput = document.getElementById("hitl-answer-input");
+const hitlSubmitBtn = document.getElementById("hitl-submit-btn");
+const hitlSkipBtn = document.getElementById("hitl-skip-btn");
 const contextCard = document.getElementById("context-card");
 const factsSummary = document.getElementById("facts-summary");
 const queriesList = document.getElementById("queries-list");
+const clarificationsBlock = document.getElementById("clarifications-block");
+const clarificationsList = document.getElementById("clarifications-list");
 const emptyState = document.getElementById("empty-state");
 const resultsSection = document.getElementById("results-section");
 const trialsList = document.getElementById("trials-list");
 const toggleAllBtn = document.getElementById("toggle-all-btn");
 
-// Escape untrusted text before inserting into HTML templates
 function escapeHtml(text) {
   const div = document.createElement("div");
   div.textContent = text ?? "";
@@ -58,6 +67,14 @@ function setThreadBadge(threadId) {
   threadBadge.classList.remove("hidden");
 }
 
+function setRunningUi(running, buttonLabel = "Matching…") {
+  state.isRunning = running;
+  matchBtn.disabled = running;
+  matchBtn.textContent = running ? buttonLabel : "Match Clinical Trials";
+  hitlSubmitBtn.disabled = running;
+  hitlSkipBtn.disabled = running;
+}
+
 // ---- Pipeline Stepper Helpers ----
 
 const STEP_ORDER = [
@@ -66,20 +83,22 @@ const STEP_ORDER = [
   "search_trials",
   "judge_criteria",
   "rank_trials",
+  "hitl",
 ];
 
 function resetStepper() {
   pipelineCard.classList.remove("hidden");
   judgeStepLabel.textContent = "Judge Criteria";
+  hitlStepLabel.textContent = "HITL Follow-up";
   for (const stepEl of document.querySelectorAll(".step")) {
-    stepEl.classList.remove("active", "done");
+    stepEl.classList.remove("active", "done", "paused");
   }
 }
 
 function setStepStatus(stepName, status) {
   const stepEl = document.querySelector(`.step[data-step="${stepName}"]`);
   if (!stepEl) return;
-  stepEl.classList.remove("active", "done");
+  stepEl.classList.remove("active", "done", "paused");
   if (status) {
     stepEl.classList.add(status);
   }
@@ -91,7 +110,17 @@ function markAllStepsDone() {
   }
 }
 
-// ---- Rendering: Extracted Facts & Queries ----
+function markPausedAtHitl() {
+  for (const stepName of STEP_ORDER) {
+    if (stepName === "hitl") {
+      setStepStatus(stepName, "paused");
+    } else {
+      setStepStatus(stepName, "done");
+    }
+  }
+}
+
+// ---- Rendering: Extracted Facts, Queries, Clarifications & HITL ----
 
 function renderFacts(facts) {
   if (!facts) {
@@ -141,6 +170,31 @@ function renderQueries(queries) {
   contextCard.classList.remove("hidden");
 }
 
+function renderClarifications(clarifications) {
+  if (!clarifications || clarifications.length === 0) {
+    clarificationsBlock.classList.add("hidden");
+    clarificationsList.innerHTML = "";
+    return;
+  }
+  clarificationsList.innerHTML = clarifications
+    .map((entry) => `<div class="clarification-item">${escapeHtml(entry)}</div>`)
+    .join("");
+  clarificationsBlock.classList.remove("hidden");
+}
+
+function renderHitlCard(payload) {
+  const questions = payload.pending_questions || [];
+  if (payload.status === "awaiting_input" && questions.length > 0) {
+    hitlQuestionsList.innerHTML = questions
+      .map((q) => `<li>${escapeHtml(q)}</li>`)
+      .join("");
+    hitlAnswerInput.value = "";
+    hitlCard.classList.remove("hidden");
+  } else {
+    hitlCard.classList.add("hidden");
+  }
+}
+
 // ---- Rendering: Trial Cards & Criterion Verdicts ----
 
 function formatStatusLabel(status) {
@@ -155,7 +209,6 @@ function formatVerdictLabel(verdict) {
   return "Needs Info";
 }
 
-// Sort verdicts so disqualifying criteria show first, then needs_info, then eligible
 function sortVerdictsForDisplay(verdicts) {
   const priority = { not_eligible: 0, needs_info: 1, eligible: 2 };
   return [...verdicts].sort((a, b) => (priority[a.verdict] ?? 3) - (priority[b.verdict] ?? 3));
@@ -168,6 +221,8 @@ function renderResults(payload) {
   setThreadBadge(payload.thread_id);
   renderFacts(payload.facts);
   renderQueries(payload.queries);
+  renderClarifications(payload.clarifications);
+  renderHitlCard(payload);
 
   const trials = payload.trials || [];
   const counts = { all: trials.length, possible: 0, not_judged: 0, ruled_out: 0 };
@@ -258,7 +313,6 @@ function renderTrialCards() {
     })
     .join("");
 
-  // Attach expand/collapse handlers without blocking ClinicalTrials.gov link clicks
   for (const header of trialsList.querySelectorAll(".trial-header")) {
     header.addEventListener("click", (event) => {
       if (event.target.closest("a")) return;
@@ -318,21 +372,24 @@ async function loadThreads(activeThreadId = null) {
     }
 
     threadsList.innerHTML = threads
-      .map(
-        (t) => `
-        <button
-          type="button"
-          class="thread-item ${t.thread_id === activeThreadId ? "active" : ""}"
-          data-thread-id="${escapeHtml(t.thread_id)}"
-        >
-          <div class="thread-item-top">
-            <span class="thread-id-text">${escapeHtml(t.thread_id)}</span>
-            <span class="thread-stats">${t.possible_count}/${t.trial_count} possible</span>
-          </div>
-          <div class="thread-preview">${escapeHtml(t.patient_preview)}</div>
-        </button>
-      `
-      )
+      .map((t) => {
+        const statusRight = t.awaiting_input
+          ? `<span class="thread-awaiting-pill">Needs Reply</span>`
+          : `<span class="thread-stats">${t.possible_count}/${t.trial_count} possible</span>`;
+        return `
+          <button
+            type="button"
+            class="thread-item ${t.thread_id === activeThreadId ? "active" : ""}"
+            data-thread-id="${escapeHtml(t.thread_id)}"
+          >
+            <div class="thread-item-top">
+              <span class="thread-id-text">${escapeHtml(t.thread_id)}</span>
+              ${statusRight}
+            </div>
+            <div class="thread-preview">${escapeHtml(t.patient_preview)}</div>
+          </button>
+        `;
+      })
       .join("");
 
     for (const btn of threadsList.querySelectorAll(".thread-item")) {
@@ -358,10 +415,14 @@ async function openSavedThread(threadId) {
     const payload = await response.json();
     patientNoteInput.value = payload.patient_note || "";
     resetStepper();
-    markAllStepsDone();
-    pipelineStatusText.textContent = "Loaded from checkpoint";
+    if (payload.status === "awaiting_input") {
+      markPausedAtHitl();
+      pipelineStatusText.textContent = "Paused — awaiting clinician follow-up";
+    } else {
+      markAllStepsDone();
+      pipelineStatusText.textContent = "Loaded from checkpoint";
+    }
     state.expandedTrials.clear();
-    // Auto-expand the top trial for quick inspection
     if (payload.trials && payload.trials.length > 0) {
       state.expandedTrials.add(payload.trials[0].nct_id);
     }
@@ -372,13 +433,18 @@ async function openSavedThread(threadId) {
   }
 }
 
-// ---- Streaming Match Execution (SSE over fetch ReadableStream) ----
+// ---- Streaming Execution (shared by /api/match and /api/threads/{id}/resume) ----
 
-function handleSseEvent(eventName, data) {
+function handleSseEvent(eventName, data, isResume) {
   if (eventName === "started") {
     setThreadBadge(data.thread_id);
-    setStepStatus("extract_facts", "active");
-    pipelineStatusText.textContent = "Extracting patient facts…";
+    if (isResume) {
+      setStepStatus("hitl", "active");
+      pipelineStatusText.textContent = "Applying follow-up response…";
+    } else {
+      setStepStatus("extract_facts", "active");
+      pipelineStatusText.textContent = "Extracting patient facts…";
+    }
   } else if (eventName === "step") {
     if (data.node === "extract_facts") {
       setStepStatus("extract_facts", "done");
@@ -402,16 +468,38 @@ function handleSseEvent(eventName, data) {
         pipelineStatusText.textContent = "Ranking trials…";
       }
     } else if (data.node === "judge_criteria") {
-      judgeStepLabel.textContent = `Judge Criteria (${data.judged_count}/${data.total_to_judge})`;
-      pipelineStatusText.textContent = `Judging criteria (${data.judged_count}/${data.total_to_judge})${data.nct_id ? ` · ${data.nct_id}` : ""}…`;
-      if (data.judged_count >= data.total_to_judge) {
+      const totalLabel = data.total_to_judge ? `${data.judged_count}/${data.total_to_judge}` : `${data.judged_count}`;
+      judgeStepLabel.textContent = `Judge Criteria (${totalLabel})`;
+      pipelineStatusText.textContent = `${isResume ? "Re-judging" : "Judging"} criteria (${totalLabel})${data.nct_id ? ` · ${data.nct_id}` : ""}…`;
+      if (data.total_to_judge && data.judged_count >= data.total_to_judge) {
         setStepStatus("judge_criteria", "done");
         setStepStatus("rank_trials", "active");
       }
     } else if (data.node === "rank_trials") {
-      markAllStepsDone();
-      pipelineStatusText.textContent = "Finalizing shortlist…";
+      setStepStatus("rank_trials", "done");
+      pipelineStatusText.textContent = "Checking for unresolved criteria…";
+    } else if (data.node === "prepare_questions") {
+      setStepStatus("hitl", "active");
+      pipelineStatusText.textContent = "Drafting follow-up questions…";
+    } else if (data.node === "ask_human") {
+      setStepStatus("hitl", "done");
+      if (data.total_to_judge > 0) {
+        setStepStatus("judge_criteria", "active");
+        judgeStepLabel.textContent = `Re-judge (0/${data.total_to_judge})`;
+        pipelineStatusText.textContent = `Re-evaluating unresolved criteria (0/${data.total_to_judge})…`;
+      } else {
+        pipelineStatusText.textContent = "Finalizing shortlist…";
+      }
     }
+  } else if (eventName === "interrupt") {
+    markPausedAtHitl();
+    pipelineStatusText.textContent = "Paused — awaiting clinician follow-up (saved in checkpoints.db)";
+    state.expandedTrials.clear();
+    if (data.trials && data.trials.length > 0) {
+      state.expandedTrials.add(data.trials[0].nct_id);
+    }
+    renderResults(data);
+    loadThreads(data.thread_id);
   } else if (eventName === "complete") {
     markAllStepsDone();
     pipelineStatusText.textContent = "Completed & saved to checkpoints.db";
@@ -427,6 +515,41 @@ function handleSseEvent(eventName, data) {
   }
 }
 
+async function consumeSseResponse(response, isResume) {
+  if (!response.ok) {
+    const errorText = await response.text();
+    throw new Error(errorText || `HTTP ${response.status}`);
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() || "";
+
+    for (const frame of frames) {
+      let eventName = "message";
+      let dataLine = "";
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event:")) {
+          eventName = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLine += line.slice(5).trim();
+        }
+      }
+      if (dataLine) {
+        handleSseEvent(eventName, JSON.parse(dataLine), isResume);
+      }
+    }
+  }
+}
+
 async function runMatch() {
   const patientNote = patientNoteInput.value.trim();
   if (!patientNote) {
@@ -435,12 +558,11 @@ async function runMatch() {
   }
 
   clearError();
-  state.isRunning = true;
-  matchBtn.disabled = true;
-  matchBtn.textContent = "Matching…";
+  setRunningUi(true, "Matching…");
   emptyState.classList.add("hidden");
   resultsSection.classList.add("hidden");
   contextCard.classList.add("hidden");
+  hitlCard.classList.add("hidden");
   resetStepper();
   pipelineStatusText.textContent = "Starting…";
 
@@ -454,51 +576,43 @@ async function runMatch() {
       body: JSON.stringify({
         patient_note: patientNote,
         use_filter: useFilterInput.checked,
+        enable_hitl: enableHitlInput.checked,
         candidate_count: candidateCount,
         judge_count: judgeCount,
       }),
     });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(errorText || `HTTP ${response.status}`);
-    }
-
-    const reader = response.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      // SSE frames are separated by blank lines
-      const frames = buffer.split("\n\n");
-      buffer = frames.pop() || "";
-
-      for (const frame of frames) {
-        let eventName = "message";
-        let dataLine = "";
-        for (const line of frame.split("\n")) {
-          if (line.startsWith("event:")) {
-            eventName = line.slice(6).trim();
-          } else if (line.startsWith("data:")) {
-            dataLine += line.slice(5).trim();
-          }
-        }
-        if (dataLine) {
-          handleSseEvent(eventName, JSON.parse(dataLine));
-        }
-      }
-    }
+    await consumeSseResponse(response, false);
   } catch (err) {
     showError(`Matching error: ${err.message}`);
     pipelineStatusText.textContent = "Error";
   } finally {
-    state.isRunning = false;
-    matchBtn.disabled = false;
-    matchBtn.textContent = "Match Clinical Trials";
+    setRunningUi(false);
+  }
+}
+
+async function submitHitlResume(answerText) {
+  if (!state.currentPayload || state.isRunning) return;
+  const threadId = state.currentPayload.thread_id;
+
+  clearError();
+  setRunningUi(true, "Re-evaluating…");
+  hitlCard.classList.add("hidden");
+  pipelineStatusText.textContent = answerText
+    ? "Resuming checkpoint & re-judging unresolved criteria…"
+    : "Skipping follow-up & finalizing…";
+
+  try {
+    const response = await fetch(`/api/threads/${encodeURIComponent(threadId)}/resume`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ answer: answerText }),
+    });
+    await consumeSseResponse(response, true);
+  } catch (err) {
+    showError(`Resume error: ${err.message}`);
+    pipelineStatusText.textContent = "Error";
+  } finally {
+    setRunningUi(false);
   }
 }
 
@@ -521,6 +635,19 @@ clearBtn.addEventListener("click", () => {
 
 matchBtn.addEventListener("click", runMatch);
 refreshThreadsBtn.addEventListener("click", () => loadThreads(state.currentPayload?.thread_id));
+
+hitlSubmitBtn.addEventListener("click", () => {
+  const answer = hitlAnswerInput.value.trim();
+  if (!answer) {
+    showError("Please enter a response, or click 'Skip Follow-up' to finalize as-is.");
+    return;
+  }
+  submitHitlResume(answer);
+});
+
+hitlSkipBtn.addEventListener("click", () => {
+  submitHitlResume("");
+});
 
 for (const tab of document.querySelectorAll(".tab")) {
   tab.addEventListener("click", () => {
