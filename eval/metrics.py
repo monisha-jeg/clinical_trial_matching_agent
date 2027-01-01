@@ -1,8 +1,8 @@
-"""Shared TREC Clinical Trials scoring, table printing, and CSV saving.
+"""Shared TREC Clinical Trials scoring math, table printing, and CSV saving.
 
-Shared by retrieval/eval_retrieval.py (which compares search methods) and
-eval/evaluate.py (which compares retrieval against the agent). This is not a
-script to run on its own.
+Shared by eval/eval_retrieval.py (which compares search methods) and
+eval/evaluate.py (which compares retrieval against the agent). Kept free of
+database or dataset loading so metrics can be tested and reused on any dataset.
 
 Metrics reported for each configuration:
   P@10      share of the top 10 trials the patient is eligible for
@@ -15,17 +15,11 @@ Metrics reported for each configuration:
 """
 import csv
 import math
-import sqlite3
-from collections.abc import Collection, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from statistics import mean, median, quantiles, stdev
-
-# Build paths from this file's location (repo root is one level above scoring/)
-# so imports work from any directory
-REPO_DIR: Path = Path(__file__).resolve().parents[1]
-DATA_DIR: Path = REPO_DIR / "data"
 
 # Judgment labels. The third one, 0, means not relevant
 ELIGIBLE: int = 2
@@ -47,7 +41,7 @@ class ConfigScore:
     ndcg_at_10: float
     ndcg_error: float  # standard error of ndcg_at_10
     eligible_first: float  # how often eligible trials rank above excluded ones
-    gain: float        # nDCG@10 gain over the first config
+    gain: float  # nDCG@10 gain over the first config
     gain_error: float  # standard error of gain
     median_ms: float
     p95_ms: float
@@ -61,13 +55,13 @@ def recall_at(ranking: Sequence[str], labels: Labels, k: int) -> float:
         if label == ELIGIBLE:
             eligible.add(nct_id)
 
-    found = eligible.intersection(ranking[:k])
+    found: set[str] = eligible.intersection(ranking[:k])
     return len(found) / len(eligible)
 
 
 def precision_at(ranking: Sequence[str], labels: Labels, k: int) -> float:
     """Share of the top k that is eligible. Trials with no judgment count as misses."""
-    eligible_count = 0
+    eligible_count: int = 0
     for nct_id in ranking[:k]:
         if labels.get(nct_id) == ELIGIBLE:
             eligible_count += 1
@@ -79,11 +73,11 @@ def eligible_first_rate(ranking: Sequence[str], labels: Labels) -> float | None:
 
     Looks only at trials in the ranking. Returns None if it has no such pair.
     """
-    eligible_so_far = 0
-    excluded_count = 0
-    correct_pairs = 0
+    eligible_so_far: int = 0
+    excluded_count: int = 0
+    correct_pairs: int = 0
     for nct_id in ranking:
-        label = labels.get(nct_id)
+        label: int | None = labels.get(nct_id)
         if label == ELIGIBLE:
             eligible_so_far += 1
         elif label == EXCLUDED:
@@ -91,7 +85,7 @@ def eligible_first_rate(ranking: Sequence[str], labels: Labels) -> float | None:
             # Every eligible trial seen before this one is correctly ranked above it
             correct_pairs += eligible_so_far
 
-    pair_count = eligible_so_far * excluded_count
+    pair_count: int = eligible_so_far * excluded_count
     if pair_count == 0:
         return None
     return correct_pairs / pair_count
@@ -99,7 +93,7 @@ def eligible_first_rate(ranking: Sequence[str], labels: Labels) -> float | None:
 
 def discounted_gain(gains: Sequence[int]) -> float:
     """Add up gains, counting each one for less the further down the ranking it is."""
-    total = 0.0
+    total: float = 0.0
     for position, gain in enumerate(gains, start=1):
         # Position 1 is divided by log2(2) = 1, position 3 by log2(4) = 2, and so on
         total += gain / math.log2(position + 1)
@@ -114,7 +108,7 @@ def ndcg_at(ranking: Sequence[str], labels: Labels, k: int) -> float:
         actual_gains.append(labels.get(nct_id, 0))
 
     # The best possible ranking puts the highest labels first
-    best_gains = sorted(labels.values(), reverse=True)[:k]
+    best_gains: list[int] = sorted(labels.values(), reverse=True)[:k]
 
     return discounted_gain(actual_gains) / discounted_gain(best_gains)
 
@@ -122,37 +116,6 @@ def ndcg_at(ranking: Sequence[str], labels: Labels, k: int) -> float:
 def standard_error(values: Sequence[float]) -> float:
     """How far the average of these values could be off by chance."""
     return stdev(values) / math.sqrt(len(values))
-
-
-def load_judged_patients(
-    indexed_trials: Collection[str], year: int
-) -> tuple[dict[str, str], dict[str, Labels]]:
-    """Return ({patient_id: text}, {patient_id: labels}) for one year's patients we can score."""
-    # Open read-only so an evaluation can never change the data
-    database_uri = (DATA_DIR / "trials.db").as_uri() + "?mode=ro"
-    db = sqlite3.connect(database_uri, uri=True)
-    judgment_rows = db.execute("SELECT patient_id, nct_id, label FROM judgments").fetchall()
-    patient_rows = db.execute(
-        "SELECT patient_id, text FROM patients WHERE year = ?", (year,)
-    ).fetchall()
-    db.close()
-
-    # Search cannot find a trial that is not indexed, so leave those judgments out
-    all_labels: dict[str, Labels] = {}
-    for patient_id, nct_id, label in judgment_rows:
-        if nct_id in indexed_trials:
-            all_labels.setdefault(patient_id, {})
-            all_labels[patient_id][nct_id] = label
-
-    # Recall is undefined for patients with no eligible trial, so leave them out
-    patients: dict[str, str] = {}
-    labels: dict[str, Labels] = {}
-    for patient_id, text in patient_rows:
-        patient_labels = all_labels.get(patient_id, {})
-        if ELIGIBLE in patient_labels.values():
-            patients[patient_id] = text
-            labels[patient_id] = patient_labels
-    return patients, labels
 
 
 def score_config(
@@ -169,18 +132,19 @@ def score_config(
     ndcg: list[float] = []
     eligible_first: list[float] = []
     for patient_id, patient_labels in labels.items():
-        ranking = rankings[patient_id]
+        ranking: list[str] = rankings[patient_id]
         precision_10.append(precision_at(ranking, patient_labels, 10))
         recall_10.append(recall_at(ranking, patient_labels, 10))
         recall_50.append(recall_at(ranking, patient_labels, 50))
         ndcg.append(ndcg_at(ranking, patient_labels, 10))
         # Skip patients with no eligible or no excluded trial in their ranking
-        patient_rate = eligible_first_rate(ranking, patient_labels)
+        patient_rate: float | None = eligible_first_rate(ranking, patient_labels)
         if patient_rate is not None:
             eligible_first.append(patient_rate)
 
     # Comparing the same patients cancels out how hard each one is, which shows
     # smaller differences than comparing two averages would
+    gains: list[float]
     if baseline is None:
         gains = [0.0] * len(ndcg)
     else:
@@ -189,7 +153,7 @@ def score_config(
             gains.append(this_ndcg - baseline_ndcg)
 
     # Cutting the times into 20 equal groups puts the last cut at 95%
-    p95_ms = quantiles(times_ms, n=20, method="inclusive")[-1]
+    p95_ms: float = quantiles(times_ms, n=20, method="inclusive")[-1]
 
     return ConfigScore(
         config=config,
@@ -224,7 +188,7 @@ def print_table(scores: Sequence[ConfigScore], trial_count: int) -> None:
     for i, score in enumerate(scores):
         # The first config is the one the others are compared with
         if i == 0:
-            gain = "-"
+            gain: str = "-"
         else:
             gain = f"{score.gain:+.3f} ± {score.gain_error:.3f}"
         print(
@@ -240,8 +204,8 @@ def print_table(scores: Sequence[ConfigScore], trial_count: int) -> None:
         )
 
     # Expected recall from picking trials at random, as a floor to compare with
-    random_recall_at_10 = min(1, 10 / trial_count)
-    random_recall_at_50 = min(1, 50 / trial_count)
+    random_recall_at_10: float = min(1.0, 10.0 / trial_count)
+    random_recall_at_50: float = min(1.0, 50.0 / trial_count)
     print(f"{'(random order)':<37}{random_recall_at_10:>10.3f}{random_recall_at_50:>10.3f}")
     print("\n± is one standard error. A gain under about two of them may be noise.")
 
@@ -257,13 +221,24 @@ def save_scores(
     """Append one line per config to a results file, so runs can be compared over time."""
     # Keep the order of these columns, so new runs line up with lines already in the
     # file. Add any new column at the end
-    column_names = [
-        "date", "note", "trials", "chunks", "patients", "config",
-        "recall@10", "recall@50", "ndcg@10", "ndcg_se", "p50_ms", "p95_ms",
-        "precision@10", "eligible_first",
+    column_names: list[str] = [
+        "date",
+        "note",
+        "trials",
+        "chunks",
+        "patients",
+        "config",
+        "recall@10",
+        "recall@50",
+        "ndcg@10",
+        "ndcg_se",
+        "p50_ms",
+        "p95_ms",
+        "precision@10",
+        "eligible_first",
     ]
-    date = datetime.now().isoformat(timespec="seconds")
-    is_new_file = not results_file.exists()
+    date: str = datetime.now().isoformat(timespec="seconds")
+    is_new_file: bool = not results_file.exists()
 
     with open(results_file, "a", newline="") as open_file:
         writer = csv.writer(open_file)

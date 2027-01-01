@@ -11,7 +11,6 @@ Usage:
 import math
 import sqlite3
 from collections import Counter
-from pathlib import Path
 
 import lancedb
 from llama_index.core import Settings, StorageContext, VectorStoreIndex
@@ -20,16 +19,11 @@ from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.retrievers.bm25 import BM25Retriever
 from llama_index.vector_stores.lancedb import LanceDBVectorStore
 
-from chunking import TrialText, make_trial_nodes
-
-# Build paths from this file's location (repo root is one level above indexing/)
-# so the script works from any directory
-DATA_DIR: Path = Path(__file__).resolve().parents[1] / "data"
+from indexing.chunking import TrialText, make_trial_nodes
+from retrieval.models import DATA_DIR, EMBED_MODEL, VECTOR_TABLE
 
 # Set to a small number for a quick test. Infinity indexes every judged trial
 MAX_TRIALS: float = float("inf")
-VECTOR_TABLE: str = "chunks"  # must match the name in retrieval/retrieval.py
-EMBED_MODEL: str = "BAAI/bge-small-en-v1.5"  # must match the model in retrieval/retrieval.py
 
 
 def print_section_counts(nodes: list[TextNode]) -> None:

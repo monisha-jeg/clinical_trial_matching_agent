@@ -46,6 +46,7 @@ With all five parts loaded, every judgment has a matching trial.
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+pip install --no-build-isolation --no-deps -e .
 
 ./data/download_data.sh     # all the data, 1.8 GB
 ```
@@ -69,8 +70,8 @@ python data/inspect_data.py                # optional: print a sample of the raw
 python indexing/put_trials_in_sqlite.py    # 1. load the trials into data/trials.db
 python indexing/put_patients_in_sqlite.py  # 2. add the patients and judgments
 python indexing/build_index.py             # 3. build the BM25 and embedding indexes
-python retrieval/trial_search.py           # 4. find trials for a sample patient
-python retrieval/eval_retrieval.py         # 5. score retrieval against the TREC judgments
+python retrieval/search.py                 # 4. find trials for a sample patient
+python eval/eval_retrieval.py              # 5. score retrieval against the TREC judgments
 python deploy/run_agent.py 2021-2          # 6. run the agent interactively for one patient
 python eval/evaluate.py retrieval agent agent+filter  # 7. evaluate the agent on TREC 2021
 ```
@@ -101,15 +102,19 @@ embedding into memory.
 | `indexing/chunking.py` | Splits trials into chunks, shared by the next two scripts |
 | `indexing/build_index.py` | Builds both indexes from scratch |
 | `indexing/update_index.py` | Adds new and changed trials to both indexes |
-| `retrieval/retrieval.py` | Embedding, BM25 and hybrid search, plus reranking |
-| `retrieval/trial_search.py` | Finds trials for one patient: search, age and sex filter, rerank. Run it for a sample |
-| `retrieval/eval_retrieval.py` | Scores each search method against the TREC judgments |
-| `retrieval/results.csv` | Saved retrieval evaluation scores |
-| `scoring/metrics.py` | Shared TREC metrics (`P@10`, `Recall@K`, `nDCG@10`, `Elig>Excl`), table printing, and CSV export |
+| `retrieval/models.py` | `Trial` and `Criterion` dataclasses, paths, and model constants (stdlib only) |
+| `retrieval/age_filtering.py` | Age and sex demographic filtering against SQLite (stdlib only) |
+| `retrieval/indexes.py` | LanceDB embedding, BM25, and hybrid retriever loaders and trial chunk assembly |
+| `retrieval/ranking.py` | Chunk-to-trial ranking, reciprocal rank fusion, and MedCPT cross-encoder reranking |
+| `retrieval/search.py` | High-level `TrialSearch` facade: search, age/sex filter, rerank. Run it for a sample |
 | `agent/llm.py` | Rate-limited Gemini wrapper with structured JSON schema outputs |
 | `agent/graph.py` | Core LangGraph state machine (fact extraction, query planning, search, parallel criterion judging, ranking) |
+| `eval/dataset.py` | Read-only SQLite loader for TREC patients and relevance judgments |
+| `eval/metrics.py` | Pure TREC metrics (`P@10`, `Recall@K`, `nDCG@10`, `Elig>Excl`), table printing, and CSV export |
+| `eval/eval_retrieval.py` | Scores each search method against the TREC judgments |
+| `eval/retrieval_results.csv` | Saved retrieval evaluation scores |
 | `eval/evaluate.py` | Scores retrieval, `agent`, `agent+filter`, and `agent+filter+judge` on TREC patients |
 | `eval/saved_answers.py` | Thread-safe SQLite LLM response cache (`data/llm_cache.db`) for repeatable evals |
 | `eval/results.csv` | Saved agent evaluation scores |
-| `deploy/run_agent.py` | Interactive single-patient CLI runner with LangGraph `MemorySaver` checkpointing |
+| `deploy/run_agent.py` | Interactive single-patient CLI runner with persistent LangGraph `SqliteSaver` checkpointing (`data/checkpoints.db`) |
 | `data/` | Downloaded zips, SQLite databases, and search indexes (ignored by git except the two scripts) |

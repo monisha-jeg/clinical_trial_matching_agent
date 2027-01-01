@@ -24,12 +24,11 @@ needs more than a day's free calls. If the calls run out, run it again later. An
 data/llm_cache.db, so later runs and other add-ons reuse them. Changing a prompt,
 schema or model asks again.
 
-The metrics are explained in scoring/metrics.py. Times cover search and reranking but
+The metrics are explained in eval/metrics.py. Times cover search and reranking but
 not Gemini, because saved answers and waiting for the rate limit would make those
 meaningless.
 """
 import argparse
-import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -40,28 +39,23 @@ from typing import Any
 from langchain_core.globals import set_llm_cache
 from langgraph.graph.state import CompiledStateGraph
 
-from saved_answers import SavedAnswers
+from agent.graph import AgentSettings, RankedTrial, build_graph
+from eval.dataset import load_judged_patients
+from eval.metrics import (
+    MAX_K,
+    ConfigScore,
+    Labels,
+    print_table,
+    save_scores,
+    score_config,
+)
+from eval.saved_answers import SavedAnswers
+from retrieval.search import TrialSearch, get_trial_search
 
 # Build paths from this file's location (repo root is one level above eval/)
 REPO_DIR: Path = Path(__file__).resolve().parents[1]
 RESULTS_FILE: Path = REPO_DIR / "eval" / "results.csv"
 LLM_CACHE_FILE: Path = REPO_DIR / "data" / "llm_cache.db"
-
-# Python only looks for imports next to the script being run, so add these folders
-sys.path.append(str(REPO_DIR / "agent"))
-sys.path.append(str(REPO_DIR / "retrieval"))
-sys.path.append(str(REPO_DIR / "scoring"))
-from graph import AgentSettings, RankedTrial, build_graph  # noqa: E402
-from metrics import (  # noqa: E402
-    MAX_K,
-    ConfigScore,
-    Labels,
-    load_judged_patients,
-    print_table,
-    save_scores,
-    score_config,
-)
-from trial_search import TrialSearch, get_trial_search  # noqa: E402
 
 # Each add-on's name on the command line, and the AgentSettings it changes. Judging more
 # than 10 trials lets it bring better ones into the top 10, not just reorder them
@@ -210,7 +204,7 @@ def main() -> None:
     # 1. Load the search and the patients, then warm up the models before timing starts
     search = get_trial_search()
     warm_up_search(search)
-    indexed_trials = set(search.reranker.summaries)  # every indexed trial has a summary
+    indexed_trials: set[str] = search.indexed_trial_ids()
     all_patients, all_labels = load_judged_patients(indexed_trials, options.year)
     patients = pick_patients(all_patients, options.patients)
     labels: dict[str, Labels] = {}

@@ -1,7 +1,8 @@
-"""Run the clinical trial matching agent interactively for one patient, with checkpointing.
+"""Run the clinical trial matching agent interactively for one patient, with SQLite checkpointing.
 
 This holds the deployment/runtime pieces that are not used by eval/evaluate.py:
-checkpointing via MemorySaver and the CLI runner for matching a single patient.
+persistent checkpointing via SqliteSaver (data/checkpoints.db) and the CLI runner
+for matching a single patient.
 
 Needs: pip install -r requirements.txt, a Gemini API key in .env (see agent/llm.py),
 and the search indexes from indexing/build_index.py.
@@ -11,31 +12,29 @@ Usage:
 """
 import sqlite3
 import sys
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.memory import MemorySaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from langgraph.checkpoint.sqlite import SqliteSaver
 
-# Build paths from this file's location (repo root is one level above deploy/)
-REPO_DIR: Path = Path(__file__).resolve().parents[1]
-
-# Python only looks for imports next to the script being run, so add agent/ and retrieval/
-sys.path.append(str(REPO_DIR / "agent"))
-sys.path.append(str(REPO_DIR / "retrieval"))
-from graph import (  # noqa: E402
+from agent.graph import (
     AgentSettings,
     CriterionVerdict,
     PatientFacts,
     RankedTrial,
     build_graph,
 )
-from trial_search import DATABASE, Criterion, Trial  # noqa: E402
+from retrieval.models import DATA_DIR, DATABASE, Criterion, Trial
+
+# Persistent SQLite database storing per-thread LangGraph checkpoints across restarts
+CHECKPOINT_DB: Path = DATA_DIR / "checkpoints.db"
 
 
-def make_checkpointer() -> MemorySaver:
-    """Create an in-memory checkpointer configured to serialize our state types cleanly."""
+def make_serializer() -> JsonPlusSerializer:
+    """Create a msgpack serializer configured to allow our custom MatchState types."""
     # Register the custom Pydantic and dataclass types stored in MatchState so
     # LangGraph can deserialize checkpoints without warnings or strict-mode errors
     allowed_types: list[tuple[str, str]] = [
@@ -46,27 +45,45 @@ def make_checkpointer() -> MemorySaver:
         (Trial.__module__, Trial.__name__),
         (Criterion.__module__, Criterion.__name__),
     ]
-    serializer = JsonPlusSerializer(allowed_msgpack_modules=allowed_types)
-    return MemorySaver(serde=serializer)
+    return JsonPlusSerializer(allowed_msgpack_modules=allowed_types)
+
+
+@contextmanager
+def open_checkpointer(checkpoint_db: Path = CHECKPOINT_DB) -> Iterator[SqliteSaver]:
+    """Open a persistent SqliteSaver and close its SQLite connection on exit."""
+    checkpoint_db.parent.mkdir(parents=True, exist_ok=True)
+    # Parallel judge_criteria branches write checkpoints from worker threads, so allow
+    # sharing the connection across threads (SqliteSaver serializes access with its lock)
+    conn: sqlite3.Connection = sqlite3.connect(str(checkpoint_db), check_same_thread=False)
+    with closing(conn):
+        saver: SqliteSaver = SqliteSaver(conn, serde=make_serializer())
+        yield saver
 
 
 def match_patient(patient_id: str) -> None:
     """Run the agent on one TREC patient and print the ranking and what ruled trials out."""
-    database = sqlite3.connect(DATABASE)
-    row = database.execute(
-        "SELECT text FROM patients WHERE patient_id = ?", (patient_id,)
-    ).fetchone()
-    database.close()
+    database: sqlite3.Connection = sqlite3.connect(DATABASE)
+    try:
+        row = database.execute(
+            "SELECT text FROM patients WHERE patient_id = ?",
+            (patient_id,),
+        ).fetchone()
+    finally:
+        database.close()
+
     if row is None:
         raise SystemExit(f'No patient "{patient_id}". IDs look like 2021-2.')
 
-    # Save checkpoints in memory keyed by patient_id so each step's state is
-    # recorded and the graph is ready for human-in-the-loop pause/resume
-    checkpointer: BaseCheckpointSaver = make_checkpointer()
-    graph = build_graph(checkpointer=checkpointer)
-    config: RunnableConfig = {"configurable": {"thread_id": patient_id}}
-    result = graph.invoke({"patient_note": row[0]}, config=config)
-    print(row[0])
+    patient_note: str = row[0]
+
+    # Save checkpoints on disk keyed by patient_id so state survives process restarts
+    # and paused human-in-the-loop runs can resume hours or days later
+    with open_checkpointer() as checkpointer:
+        graph = build_graph(checkpointer=checkpointer)
+        config: RunnableConfig = {"configurable": {"thread_id": patient_id}}
+        result = graph.invoke({"patient_note": patient_note}, config=config)
+
+    print(patient_note)
     for trial in result["ranking"]:
         print(
             f"\n{trial.rank}. {trial.nct_id} {trial.title}\n"

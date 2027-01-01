@@ -16,7 +16,6 @@ import operator
 import sys
 from collections import Counter
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Annotated, Literal, TypedDict
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -25,11 +24,9 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field
 
-from llm import BadAnswerError, get_model
-
-# Python only looks for imports next to the script being run, so add retrieval/
-sys.path.append(str(Path(__file__).resolve().parents[1] / "retrieval"))
-from trial_search import CANDIDATE_COUNT, Trial, get_trial_search  # noqa: E402
+from agent.llm import BadAnswerError, get_model
+from retrieval.models import Trial
+from retrieval.search import CANDIDATE_COUNT, get_trial_search
 
 
 # ---- Schemas: the shape of each step's output ----
@@ -351,7 +348,7 @@ def rank_trials(state: MatchState) -> MatchState:
 def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStateGraph:
     """Connect the five steps, with one parallel judge_criteria per trial.
 
-    Pass a checkpointer (such as MemorySaver) to save state after each step so a
+    Pass a checkpointer (such as SqliteSaver) to save state after each step so a
     run can be inspected or paused and resumed later. Leave it None for stateless
     batch runs such as evaluation.
     """

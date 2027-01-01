@@ -19,8 +19,9 @@ import sqlite3
 import lancedb
 from llama_index.core.schema import TextNode
 
-from build_index import DATA_DIR, VECTOR_TABLE, add_embeddings, save_bm25_index
-from chunking import TrialText, make_trial_nodes
+from indexing.build_index import add_embeddings, save_bm25_index
+from indexing.chunking import TrialText, make_trial_nodes
+from retrieval.models import DATA_DIR, VECTOR_TABLE
 
 # The parts of a chunk that get embedded: title, category, text
 ChunkContent = tuple[str, str, str]

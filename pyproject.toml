@@ -1,0 +1,12 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clinical-trial-matching-agent"
+version = "0.1.0"
+description = "Agentic clinical trial matching with hybrid retrieval, MedCPT reranking, and LangGraph."
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+include = ["agent*", "deploy*", "eval*", "indexing*", "retrieval*"]
