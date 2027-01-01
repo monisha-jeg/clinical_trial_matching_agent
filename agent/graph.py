@@ -24,7 +24,7 @@ from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send, interrupt
 from pydantic import BaseModel, Field
 
-from agent.llm import BadAnswerError, get_model
+from agent.llm import FRONTIER_MODEL, MODEL_NAME, BadAnswerError, get_model
 from retrieval.models import Criterion, Trial
 from retrieval.search import CANDIDATE_COUNT, get_trial_search
 
@@ -85,6 +85,8 @@ class CriterionVerdict(BaseModel):
     verdict: Verdict
     rationale: str
     confidence: float
+    model_used: str = ""  # Gemini model that produced this verdict
+    escalated: bool = False  # True when re-evaluated by the stronger frontier model
 
 
 # "possible" has no verdict of not_eligible, and "ruled_out" has at least one.
@@ -123,6 +125,12 @@ class AgentSettings:
     use_filter: bool = True  # drop trials whose age or sex limits rule the patient out
     candidate_count: int = CANDIDATE_COUNT  # trials search_trials passes on
     judge_count: int = CANDIDATE_COUNT  # how many of those to judge, best first; 0 for none
+    use_routing: bool = False  # escalate uncertain or lone-disqualifier criteria to frontier model
+    frontier_model: str = FRONTIER_MODEL  # stronger model used for escalated criteria
+    escalation_confidence: float = 0.75  # escalate any criterion below this confidence
+    lone_disqualifier_confidence: float = 0.90  # double-check a single not_eligible criterion
+    unspecified_confidence: float = 0.85  # double-check uncertain "unspecified" headings
+    max_escalated_trials: int = 10  # cap frontier calls per patient
     enable_hitl: bool = False  # pause to ask follow-up questions on needs_info criteria
     max_hitl_rounds: int = 1  # maximum human follow-up rounds before finalizing
     hitl_trial_count: int = 5  # top "possible" trials considered when drafting questions
@@ -166,11 +174,13 @@ class MatchState(TypedDict, total=False):
     hitl_rounds: int  # how many HITL follow-up rounds have finished
 
 
-class JudgeTask(TypedDict):
-    """What each parallel judge_criteria gets, instead of the whole state."""
+class JudgeTask(TypedDict, total=False):
+    """What each parallel judge_criteria or escalate_criteria call receives."""
 
     patient_note: str
     trial: Trial
+    model_name: str
+    escalated: bool
 
 
 # ---- Steps: each reads the state and returns only the fields it adds ----
@@ -263,9 +273,14 @@ def send_trials_to_judges(state: MatchState) -> list[Send] | str:
     return tasks
 
 
-def judge_criteria(state: JudgeTask) -> MatchState:
-    """Step 4 (LLM): give a verdict on each criterion of one trial."""
-    instructions = (
+def evaluate_trial_criteria(
+    patient_note: str,
+    trial: Trial,
+    model_name: str = MODEL_NAME,
+    escalated: bool = False,
+) -> list[CriterionVerdict]:
+    """Run one LLM call to judge every criterion in trial against patient_note."""
+    instructions: str = (
         "Decide whether a patient meets each eligibility criterion of a clinical trial. You\n"
         "are given the patient's note and the trial's numbered criteria. Answer every number\n"
         "exactly once.\n"
@@ -284,28 +299,27 @@ def judge_criteria(state: JudgeTask) -> MatchState:
         "- Something the note does not mention is not evidence against the patient. Use\n"
         "  not_eligible only when the note shows a conflict.\n"
     )
-    trial = state["trial"]
 
     # Number the criteria, so the model can refer to them without copying the text
     criterion_lines: list[str] = []
     for number, criterion in enumerate(trial.criteria, start=1):
-        label = criterion.section
+        label: str = criterion.section
         if criterion.category:
             label += f", {criterion.category}"
         criterion_lines.append(f"{number}. [{label}] {criterion.text}")
-    numbered_criteria = "\n".join(criterion_lines)
-    content = (
-        f"Patient note:\n{state['patient_note']}\n\n"
+    numbered_criteria: str = "\n".join(criterion_lines)
+    content: str = (
+        f"Patient note:\n{patient_note}\n\n"
         f"Trial: {trial.title}\n{trial.summary}\n\n"
         f"Criteria:\n{numbered_criteria}"
     )
 
     # One bad answer should not lose the other trials, so leave this one unjudged
     try:
-        trial_answer = get_model().ask(instructions, content, TrialAnswer)
+        trial_answer: TrialAnswer = get_model(model_name).ask(instructions, content, TrialAnswer)
     except BadAnswerError as error:
-        print(f"Could not judge {trial.nct_id}: {error}", file=sys.stderr)
-        return {"verdicts": []}
+        print(f"Could not judge {trial.nct_id} with {model_name}: {error}", file=sys.stderr)
+        return []
 
     answers_by_number: dict[int, CriterionAnswer] = {}
     for answer in trial_answer.answers:
@@ -314,7 +328,7 @@ def judge_criteria(state: JudgeTask) -> MatchState:
     # Go through the trial's criteria, not the answers, so a skipped one still shows up
     verdicts: list[CriterionVerdict] = []
     for number, criterion in enumerate(trial.criteria, start=1):
-        answer = answers_by_number.get(
+        answer: CriterionAnswer = answers_by_number.get(
             number,
             CriterionAnswer(
                 criterion_number=number,
@@ -331,8 +345,119 @@ def judge_criteria(state: JudgeTask) -> MatchState:
                 verdict=answer.verdict,
                 rationale=answer.rationale,
                 confidence=answer.confidence,
+                model_used=model_name,
+                escalated=escalated,
             )
         )
+    return verdicts
+
+
+def judge_criteria(state: JudgeTask) -> MatchState:
+    """Step 4a (fast LLM): give a first-pass verdict on each criterion of one trial."""
+    verdicts: list[CriterionVerdict] = evaluate_trial_criteria(
+        patient_note=state["patient_note"],
+        trial=state["trial"],
+        model_name=state.get("model_name", MODEL_NAME),
+        escalated=False,
+    )
+    return {"verdicts": verdicts}
+
+
+def find_criteria_to_escalate(state: MatchState) -> list[tuple[Trial, list[Criterion]]]:
+    """Identify hard or high-stakes criteria to re-evaluate with the stronger model.
+
+    Escalates criteria that have low confidence, are a lone disqualifier ruling out an
+    otherwise possible trial, or have an ambiguous "unspecified" section heading.
+    Already-escalated criteria are skipped so HITL rounds never re-escalate them.
+    """
+    settings: AgentSettings = state.get("settings", AgentSettings())
+    trials_by_id: dict[str, Trial] = {}
+    for trial in state.get("candidate_trials", []):
+        trials_by_id[trial.nct_id] = trial
+
+    verdicts_by_trial: dict[str, list[CriterionVerdict]] = {}
+    for verdict in state.get("verdicts", []):
+        verdicts_by_trial.setdefault(verdict.nct_id, []).append(verdict)
+
+    escalations: list[tuple[Trial, list[Criterion]]] = []
+    for trial in state.get("candidate_trials", []):
+        trial_verdicts: list[CriterionVerdict] = verdicts_by_trial.get(trial.nct_id, [])
+        if not trial_verdicts:
+            continue
+
+        not_eligible_count: int = sum(
+            1 for v in trial_verdicts if v.verdict == "not_eligible"
+        )
+        verdict_by_key: dict[tuple[str, str], CriterionVerdict] = {}
+        for verdict in trial_verdicts:
+            verdict_by_key[(verdict.section, verdict.criterion_quote)] = verdict
+
+        hard_criteria: list[Criterion] = []
+        for criterion in trial.criteria:
+            verdict_item: CriterionVerdict | None = verdict_by_key.get(
+                (criterion.section, criterion.text)
+            )
+            if verdict_item is None or verdict_item.escalated:
+                continue
+
+            is_low_confidence: bool = verdict_item.confidence < settings.escalation_confidence
+            is_lone_disqualifier: bool = (
+                not_eligible_count == 1
+                and verdict_item.verdict == "not_eligible"
+                and verdict_item.confidence < settings.lone_disqualifier_confidence
+            )
+            is_uncertain_unspecified: bool = (
+                verdict_item.section == "unspecified"
+                and verdict_item.confidence < settings.unspecified_confidence
+            )
+            if is_low_confidence or is_lone_disqualifier or is_uncertain_unspecified:
+                hard_criteria.append(criterion)
+
+        if hard_criteria:
+            escalations.append((trial, hard_criteria))
+            if len(escalations) >= settings.max_escalated_trials:
+                break
+
+    return escalations
+
+
+def route_escalations(state: MatchState) -> list[Send] | str:
+    """Fan out escalate_criteria for trials with hard criteria, or go straight to ranking."""
+    settings: AgentSettings = state.get("settings", AgentSettings())
+    if not settings.use_routing:
+        return "rank_trials"
+
+    escalations: list[tuple[Trial, list[Criterion]]] = find_criteria_to_escalate(state)
+    if not escalations:
+        return "rank_trials"
+
+    patient_context: str = format_patient_context(state)
+    tasks: list[Send] = []
+    for trial, hard_criteria in escalations:
+        slim_trial: Trial = Trial(
+            nct_id=trial.nct_id,
+            title=trial.title,
+            summary=trial.summary,
+            criteria=hard_criteria,
+        )
+        task: JudgeTask = {
+            "patient_note": patient_context,
+            "trial": slim_trial,
+            "model_name": settings.frontier_model,
+            "escalated": True,
+        }
+        tasks.append(Send("escalate_criteria", task))
+    return tasks
+
+
+def escalate_criteria(state: JudgeTask) -> MatchState:
+    """Step 4b (stronger LLM): re-evaluate only escalated hard criteria of one trial."""
+    verdicts: list[CriterionVerdict] = evaluate_trial_criteria(
+        patient_note=state["patient_note"],
+        trial=state["trial"],
+        model_name=state.get("model_name", FRONTIER_MODEL),
+        escalated=True,
+    )
     return {"verdicts": verdicts}
 
 
@@ -547,8 +672,9 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     graph.add_node("extract_facts", extract_facts)
     graph.add_node("plan_queries", plan_queries)
     graph.add_node("search_trials", search_trials)
-    # This step gets a JudgeTask from its Send, not the shared state
+    # These steps get a JudgeTask from Send, not the shared state
     graph.add_node("judge_criteria", judge_criteria, input_schema=JudgeTask)
+    graph.add_node("escalate_criteria", escalate_criteria, input_schema=JudgeTask)
     graph.add_node("rank_trials", rank_trials)
     graph.add_node("prepare_questions", prepare_questions)
     graph.add_node("ask_human", ask_human)
@@ -560,7 +686,11 @@ def build_graph(checkpointer: BaseCheckpointSaver | None = None) -> CompiledStat
     graph.add_conditional_edges(
         "search_trials", send_trials_to_judges, ["judge_criteria", "rank_trials"]
     )
-    graph.add_edge("judge_criteria", "rank_trials")
+    # Optionally escalate hard or lone-disqualifier criteria to the frontier model
+    graph.add_conditional_edges(
+        "judge_criteria", route_escalations, ["escalate_criteria", "rank_trials"]
+    )
+    graph.add_edge("escalate_criteria", "rank_trials")
     # When HITL is enabled and top possible trials still need info, draft questions and pause
     graph.add_conditional_edges(
         "rank_trials", route_after_ranking, ["prepare_questions", END]

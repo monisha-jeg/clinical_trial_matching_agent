@@ -14,6 +14,7 @@ const state = {
 const sampleSelect = document.getElementById("sample-select");
 const patientNoteInput = document.getElementById("patient-note");
 const useFilterInput = document.getElementById("use-filter");
+const useRoutingInput = document.getElementById("use-routing");
 const enableHitlInput = document.getElementById("enable-hitl");
 const candidateCountInput = document.getElementById("candidate-count");
 const judgeCountInput = document.getElementById("judge-count");
@@ -265,6 +266,7 @@ function renderTrialCards() {
                   <div class="verdict-tags">
                     <span class="badge badge-${escapeHtml(v.verdict)}">${formatVerdictLabel(v.verdict)}</span>
                     <span class="section-tag">${escapeHtml(v.section)}</span>
+                    ${v.escalated ? `<span class="badge badge-escalated" title="Escalated to ${escapeHtml(v.model_used || "frontier model")}">Hydrogen</span>` : ""}
                   </div>
                   <span class="confidence-text">confidence ${Math.round((v.confidence ?? 0) * 100)}%</span>
                 </div>
@@ -475,7 +477,12 @@ function handleSseEvent(eventName, data, isResume) {
         setStepStatus("judge_criteria", "done");
         setStepStatus("rank_trials", "active");
       }
+    } else if (data.node === "escalate_criteria") {
+      setStepStatus("judge_criteria", "active");
+      judgeStepLabel.textContent = `Escalated (${data.escalated_count})`;
+      pipelineStatusText.textContent = `Escalating hard criteria to ${data.model_used || "gemini-4-hydrogen"} (${data.escalated_count})${data.nct_id ? ` · ${data.nct_id}` : ""}…`;
     } else if (data.node === "rank_trials") {
+      setStepStatus("judge_criteria", "done");
       setStepStatus("rank_trials", "done");
       pipelineStatusText.textContent = "Checking for unresolved criteria…";
     } else if (data.node === "prepare_questions") {
@@ -576,6 +583,7 @@ async function runMatch() {
       body: JSON.stringify({
         patient_note: patientNote,
         use_filter: useFilterInput.checked,
+        use_routing: useRoutingInput.checked,
         enable_hitl: enableHitlInput.checked,
         candidate_count: candidateCount,
         judge_count: judgeCount,

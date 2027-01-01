@@ -62,15 +62,19 @@ LLM_CACHE_FILE: Path = REPO_DIR / "data" / "llm_cache.db"
 AGENT_ADD_ONS: dict[str, dict[str, Any]] = {
     "filter": {"use_filter": True},
     "judge": {"judge_count": 20},
+    "route": {"use_routing": True},
 }
 
 
 @dataclass
 class Matches:
-    """The trials one system found for one patient."""
+    """The trials one system found for one patient, plus optional routing stats."""
 
     ranking: list[str]  # NCT IDs, best first
     search_ms: float
+    judged_criteria: int = 0
+    escalated_criteria: int = 0
+    escalated_calls: int = 0
 
 
 def parse_system(system: str) -> AgentSettings | None:
@@ -122,25 +126,39 @@ def match_with_retrieval(patient_note: str) -> Matches:
 
 
 def match_with_agent(patient_note: str, settings: AgentSettings) -> Matches:
-    """Run the whole agent and return its ranking."""
+    """Run the whole agent and return its ranking and escalation counts."""
     ranking: list[RankedTrial] = []
-    search_start = 0.0
-    search_ms = 0.0
+    search_start: float = 0.0
+    search_ms: float = 0.0
+    judged_criteria: int = 0
+    escalated_criteria: int = 0
+    escalated_calls: int = 0
     # "updates" gives each step's output as it finishes, which lets us time the search
     # step alone: it starts when plan_queries finishes
-    inputs = {"patient_note": patient_note, "settings": settings}
+    inputs: dict[str, Any] = {"patient_note": patient_note, "settings": settings}
     for update in get_agent_graph().stream(inputs, stream_mode="updates"):
         if "plan_queries" in update:
             search_start = time.perf_counter()
         elif "search_trials" in update:
-            search_ms = (time.perf_counter() - search_start) * 1000
+            search_ms = (time.perf_counter() - search_start) * 1000.0
+        elif "judge_criteria" in update:
+            judged_criteria += len(update["judge_criteria"].get("verdicts", []))
+        elif "escalate_criteria" in update:
+            escalated_calls += 1
+            escalated_criteria += len(update["escalate_criteria"].get("verdicts", []))
         elif "rank_trials" in update:
             ranking = update["rank_trials"]["ranking"]
 
     nct_ids: list[str] = []
     for trial in ranking:
         nct_ids.append(trial.nct_id)
-    return Matches(nct_ids, search_ms)
+    return Matches(
+        ranking=nct_ids,
+        search_ms=search_ms,
+        judged_criteria=judged_criteria,
+        escalated_criteria=escalated_criteria,
+        escalated_calls=escalated_calls,
+    )
 
 
 def pick_patients(patients: dict[str, str], count: int | None) -> dict[str, str]:
@@ -165,6 +183,9 @@ def score_system(
     settings = parse_system(system)
     rankings: dict[str, list[str]] = {}
     times_ms: list[float] = []
+    total_judged_criteria: int = 0
+    total_escalated_criteria: int = 0
+    total_escalated_calls: int = 0
     for i, (patient_id, patient_note) in enumerate(patients.items(), start=1):
         print(f"\r{system}: patient {i} of {len(patients)}", end="", flush=True)
         if settings is None:
@@ -173,7 +194,17 @@ def score_system(
             matches = match_with_agent(patient_note, settings)
         rankings[patient_id] = matches.ranking
         times_ms.append(matches.search_ms)
+        total_judged_criteria += matches.judged_criteria
+        total_escalated_criteria += matches.escalated_criteria
+        total_escalated_calls += matches.escalated_calls
     print()
+    if settings is not None and settings.use_routing and total_judged_criteria > 0:
+        escalation_pct: float = (total_escalated_criteria / total_judged_criteria) * 100.0
+        print(
+            f"  routing ({settings.frontier_model}): escalated "
+            f"{total_escalated_criteria}/{total_judged_criteria} criteria "
+            f"({escalation_pct:.1f}%) across {total_escalated_calls} trial calls"
+        )
     return score_config(system, rankings, labels, times_ms, baseline)
 
 
@@ -182,7 +213,7 @@ def read_arguments(arguments: Sequence[str] | None = None) -> argparse.Namespace
     parser = argparse.ArgumentParser(description="Score retrieval and the agent on TREC patients.")
     parser.add_argument(
         "systems", nargs="+", type=check_system, metavar="SYSTEM",
-        help="retrieval, or agent with any of +filter and +judge; the first is the baseline",
+        help="retrieval, or agent with any of +filter, +judge and +route; the first is the baseline",
     )
     parser.add_argument(
         "--year", type=int, choices=[2021, 2022], default=2021, help="which TREC patients to score"

@@ -1,10 +1,17 @@
-"""The language model used by the agent's LLM steps: Gemini, through LangChain.
+"""The language models used by the agent's LLM steps: Gemini, through LangChain.
 
 Needs a Gemini API key from https://aistudio.google.com in a .env file in the repo
 root: GOOGLE_API_KEY=your-key
 
+Supports tiered routing by maintaining one cached, rate-limited GeminiModel per
+model name:
+  - MODEL_NAME     ("gemini-3.5-flash-lite"): fast/cheap tier for bulk judging
+  - FRONTIER_MODEL ("gemini-4-hydrogen"): stronger tier for uncertain or high-stakes criteria
+
   facts = get_model().ask("Extract facts about the patient.", note, PatientFacts)
+  answer = get_model(FRONTIER_MODEL).ask(instructions, content, TrialAnswer)
 """
+import os
 from pathlib import Path
 from threading import Lock
 
@@ -17,12 +24,29 @@ from pydantic import BaseModel
 # Read the API key from .env in the repo root (one level above agent/)
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
-# Flash-Lite reportedly allows about 500 free requests a day; the larger Flash
-# models allow about 20. Your own limits are shown in Google AI Studio.
+# Fast workhorse model for fact extraction, query planning, and first-pass criterion judging
 MODEL_NAME: str = "gemini-3.5-flash-lite"
+# Stronger model for tiered escalation on low-confidence or lone-disqualifier criteria
+FRONTIER_MODEL: str = "gemini-4-hydrogen"
+
 MAX_OUTPUT_TOKENS: int = 16_000  # includes the model's thinking, not just the answer
-REQUEST_TIMEOUT_SECONDS: float = 120
-CALLS_PER_SECOND: float = 12 / 60  # the free tier reportedly allows about 15 a minute
+REQUEST_TIMEOUT_SECONDS: float = 120.0
+
+# Conservative default requests-per-minute limits per model (override with GEMINI_RPM)
+DEFAULT_RPM_BY_MODEL: dict[str, float] = {
+    MODEL_NAME: 60.0,
+    FRONTIER_MODEL: 30.0,
+}
+FALLBACK_RPM: float = 30.0
+
+
+def calls_per_second_for(model_name: str) -> float:
+    """Return the configured rate limit (requests/second) for a given Gemini model."""
+    env_override: str | None = os.getenv("GEMINI_RPM")
+    if env_override is not None and env_override.strip():
+        return float(env_override) / 60.0
+    rpm: float = DEFAULT_RPM_BY_MODEL.get(model_name, FALLBACK_RPM)
+    return rpm / 60.0
 
 
 class BadAnswerError(ValueError):
@@ -34,9 +58,12 @@ class GeminiModel:
 
     def __init__(self, model_name: str = MODEL_NAME) -> None:
         """Set up the model. Raises an error if there is no API key."""
+        self.model_name: str = model_name
         # Waits before a call when needed. Each GeminiModel has its own limiter, so share
         # one per model name by using get_model()
-        rate_limiter = InMemoryRateLimiter(requests_per_second=CALLS_PER_SECOND)
+        rate_limiter = InMemoryRateLimiter(
+            requests_per_second=calls_per_second_for(model_name)
+        )
         self.chat_model: ChatGoogleGenerativeAI = ChatGoogleGenerativeAI(
             model=model_name,
             max_output_tokens=MAX_OUTPUT_TOKENS,

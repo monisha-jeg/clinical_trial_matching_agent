@@ -129,6 +129,7 @@ def match_patient(
     answer: str | None = None,
     fresh: bool = False,
     enable_hitl: bool = True,
+    use_routing: bool = True,
 ) -> None:
     """Run or resume the agent for one TREC patient, persisting state in SQLite."""
     database: sqlite3.Connection = sqlite3.connect(DATABASE)
@@ -170,7 +171,10 @@ def match_patient(
                 f'No paused HITL run found for "{patient_id}". Run without --answer first.'
             )
         else:
-            settings: AgentSettings = AgentSettings(enable_hitl=enable_hitl)
+            settings: AgentSettings = AgentSettings(
+                enable_hitl=enable_hitl,
+                use_routing=use_routing,
+            )
             graph.invoke({"patient_note": patient_note, "settings": settings}, config=config)
 
         # If the run paused for human input, let the user reply immediately or exit
@@ -209,6 +213,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="run straight through without pausing for follow-up questions",
     )
+    parser.add_argument(
+        "--no-route",
+        action="store_true",
+        help="disable tiered model routing (use fast model only)",
+    )
     return parser.parse_args()
 
 
@@ -219,4 +228,5 @@ if __name__ == "__main__":
         answer=options.answer,
         fresh=options.fresh,
         enable_hitl=not options.no_hitl,
+        use_routing=not options.no_route,
     )

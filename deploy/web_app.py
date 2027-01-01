@@ -62,6 +62,10 @@ class MatchRequest(BaseModel):
     use_filter: bool = Field(default=True, description="Filter trials by extracted age and sex")
     candidate_count: int = Field(default=CANDIDATE_COUNT, ge=1, le=50)
     judge_count: int = Field(default=CANDIDATE_COUNT, ge=0, le=50)
+    use_routing: bool = Field(
+        default=True,
+        description="Escalate low-confidence or lone-disqualifier criteria to gemini-4-hydrogen",
+    )
     enable_hitl: bool = Field(
         default=True,
         description="Pause to ask clinician follow-up questions on needs_info criteria",
@@ -345,6 +349,7 @@ def stream_graph_run(
             config: RunnableConfig = {"configurable": {"thread_id": thread_id}}
 
             judged_trials: int = 0
+            escalated_trials: int = 0
             total_to_judge: int = initial_judge_total
 
             for update in graph.stream(graph_input, config=config, stream_mode="updates"):
@@ -366,6 +371,7 @@ def stream_graph_run(
                         1 for trial in candidates[:effective_judge_count] if trial.criteria
                     )
                     judged_trials = 0
+                    escalated_trials = 0
                     yield format_sse(
                         "step",
                         {
@@ -389,6 +395,22 @@ def stream_graph_run(
                             "nct_id": nct_id,
                         },
                     )
+                elif "escalate_criteria" in update:
+                    escalated_trials += 1
+                    esc_verdicts: list[CriterionVerdict] = update["escalate_criteria"].get(
+                        "verdicts", []
+                    )
+                    esc_nct_id: str = esc_verdicts[0].nct_id if esc_verdicts else ""
+                    model_used: str = esc_verdicts[0].model_used if esc_verdicts else ""
+                    yield format_sse(
+                        "step",
+                        {
+                            "node": "escalate_criteria",
+                            "escalated_count": escalated_trials,
+                            "nct_id": esc_nct_id,
+                            "model_used": model_used,
+                        },
+                    )
                 elif "rank_trials" in update:
                     yield format_sse("step", {"node": "rank_trials"})
                 elif "prepare_questions" in update:
@@ -401,6 +423,7 @@ def stream_graph_run(
                     )
                 elif "ask_human" in update:
                     judged_trials = 0
+                    escalated_trials = 0
                     yield format_sse(
                         "step",
                         {
@@ -479,6 +502,7 @@ def match_patient_stream(request: MatchRequest) -> StreamingResponse:
         use_filter=request.use_filter,
         candidate_count=request.candidate_count,
         judge_count=effective_judge_count,
+        use_routing=request.use_routing,
         enable_hitl=request.enable_hitl,
         max_hitl_rounds=request.max_hitl_rounds,
     )

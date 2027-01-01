@@ -825,6 +825,12 @@ code {
   border-color: var(--neutral-border);
 }
 
+.badge-escalated {
+  background: #eef2ff;
+  color: #4338ca;
+  border-color: #c7d2fe;
+}
+
 .expand-chevron {
   font-size: 0.82rem;
   color: var(--text-soft);

@@ -5,12 +5,15 @@ Given a patient summary, the goal is to find relevant clinical trials, check eac
 eligibility criterion against the patient, and return a ranked shortlist. Every
 verdict (eligible, not eligible, needs info) will cite the criterion it is based on.
 
+**Architecture diagram:** [View in Excalidraw](https://excalidraw.com/#json=syI6vF8J98pkF_C61Lxs3,hjEApyuSmn2Y2yMxmabvyA) (source file: `flow.excalidraw`).
+
 ## Status
 
 Working so far: loading trials into SQLite, splitting eligibility text into
 individual criteria, keyword (BM25), embedding and hybrid search with MedCPT
 reranking, a LangGraph matching agent with structured outputs, age/sex filtering,
-parallel per-trial criterion judging, persistent SQLite checkpointing with
+parallel per-trial criterion judging, tiered model routing (`gemini-3.5-flash-lite`
+with escalation to `gemini-4-hydrogen`), persistent SQLite checkpointing with
 human-in-the-loop (HITL) follow-up questions, a FastAPI web UI, and TREC evaluation
 (P@10, Recall@K, nDCG@10, eligible-above-excluded).
 
@@ -24,7 +27,6 @@ without the age/sex filter (`+0.036 ± 0.009` nDCG@10 from filtering alone). The
 
 Planned:
 
-- Tiered model routing (fast model for straightforward criteria, frontier model for hard ones)
 - Focused hand-labeled criterion gold set (~50 tricky cases), cost/latency/accuracy ablations, failure-mode write-up, and CI regression tests
 - An MCP server exposing `search_trials`, `get_trial`, and `check_criterion`, plus containerizing the web UI demo
 
@@ -114,10 +116,11 @@ embedding into memory.
 | `eval/metrics.py` | Pure TREC metrics (`P@10`, `Recall@K`, `nDCG@10`, `Elig>Excl`), table printing, and CSV export |
 | `eval/eval_retrieval.py` | Scores each search method against the TREC judgments |
 | `eval/retrieval_results.csv` | Saved retrieval evaluation scores |
-| `eval/evaluate.py` | Scores retrieval, `agent`, `agent+filter`, and `agent+filter+judge` on TREC patients |
+| `eval/evaluate.py` | Scores retrieval, `agent`, `agent+filter`, `agent+filter+judge`, and `+route` on TREC patients |
 | `eval/saved_answers.py` | Thread-safe SQLite LLM response cache (`data/llm_cache.db`) for repeatable evals |
 | `eval/results.csv` | Saved agent evaluation scores |
 | `deploy/run_agent.py` | Interactive single-patient CLI runner with persistent LangGraph `SqliteSaver` checkpointing (`data/checkpoints.db`) |
 | `deploy/web_app.py` | FastAPI web UI and SSE streaming API backed by `SqliteSaver` checkpoints |
 | `deploy/static/` | Single-page HTML/CSS/JS clinical workstation frontend served by `deploy/web_app.py` |
+| `flow.excalidraw` | Architecture diagram source ([view in Excalidraw](https://excalidraw.com/#json=syI6vF8J98pkF_C61Lxs3,hjEApyuSmn2Y2yMxmabvyA)) |
 | `data/` | Downloaded zips, SQLite databases, and search indexes (ignored by git except the two scripts) |
