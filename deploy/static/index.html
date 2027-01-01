@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Clinical Trial Matching Agent</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">+</span>
+        <div>
+          <h1>Clinical Trial Matching</h1>
+          <p class="subtitle">Multi-query embedding search · MedCPT reranking · Criterion-level eligibility judging</p>
+        </div>
+      </div>
+      <div class="topbar-meta">
+        <span id="thread-badge" class="thread-badge hidden"></span>
+      </div>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left column: Patient note input, settings, and saved checkpoint history -->
+    <aside class="panel input-panel">
+      <section class="card">
+        <div class="card-header">
+          <h2>Patient Clinical Note</h2>
+          <button id="clear-btn" type="button" class="btn-link">Clear</button>
+        </div>
+
+        <label class="field-label" for="sample-select">Load TREC sample patient</label>
+        <select id="sample-select" class="select-input">
+          <option value="">— Paste your own note or choose a sample —</option>
+        </select>
+
+        <label class="field-label" for="patient-note">Clinical summary</label>
+        <textarea
+          id="patient-note"
+          class="note-input"
+          rows="9"
+          placeholder="Paste a patient summary (age, sex, diagnoses, medications, lab results, history)…"
+        ></textarea>
+
+        <div class="settings-grid">
+          <label class="checkbox-field">
+            <input id="use-filter" type="checkbox" checked />
+            <span>Age &amp; sex filter</span>
+          </label>
+
+          <label class="number-field">
+            <span>Candidates</span>
+            <input id="candidate-count" type="number" min="1" max="50" value="10" />
+          </label>
+
+          <label class="number-field">
+            <span>Judge top</span>
+            <input id="judge-count" type="number" min="0" max="50" value="10" />
+          </label>
+        </div>
+
+        <button id="match-btn" type="button" class="btn-primary">
+          Match Clinical Trials
+        </button>
+        <p class="hint">
+          Runs fact extraction, query planning, search &amp; rerank, and parallel criterion judging.
+          Set <strong>Judge top = 0</strong> for fast retrieval without per-trial LLM judging.
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Saved Runs</h2>
+          <button id="refresh-threads-btn" type="button" class="btn-link">Refresh</button>
+        </div>
+        <p class="hint compact">Checkpointed in <code>data/checkpoints.db</code> via SqliteSaver.</p>
+        <div id="threads-list" class="threads-list">
+          <p class="empty-muted">No saved runs yet.</p>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Right column: Live pipeline progress, extracted context, and ranked trial cards -->
+    <section class="results-column">
+      <div id="error-banner" class="error-banner hidden" role="alert"></div>
+
+      <!-- Live 5-step pipeline tracker -->
+      <section id="pipeline-card" class="card pipeline-card hidden">
+        <div class="pipeline-header">
+          <h2>Matching Pipeline</h2>
+          <span id="pipeline-status-text" class="pipeline-status-text">Running…</span>
+        </div>
+        <ol class="stepper">
+          <li class="step" data-step="extract_facts">
+            <span class="step-dot"></span>
+            <span class="step-label">Extract Facts</span>
+          </li>
+          <li class="step" data-step="plan_queries">
+            <span class="step-dot"></span>
+            <span class="step-label">Plan Queries</span>
+          </li>
+          <li class="step" data-step="search_trials">
+            <span class="step-dot"></span>
+            <span class="step-label">Search &amp; Rerank</span>
+          </li>
+          <li class="step" data-step="judge_criteria">
+            <span class="step-dot"></span>
+            <span class="step-label" id="judge-step-label">Judge Criteria</span>
+          </li>
+          <li class="step" data-step="rank_trials">
+            <span class="step-dot"></span>
+            <span class="step-label">Rank Shortlist</span>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Extracted facts and planned search queries -->
+      <section id="context-card" class="card context-card hidden">
+        <div class="context-grid">
+          <div>
+            <h3>Extracted Patient Facts</h3>
+            <div id="facts-summary" class="facts-summary"></div>
+          </div>
+          <div>
+            <h3>Planned Search Queries</h3>
+            <div id="queries-list" class="chip-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Empty state before first run -->
+      <section id="empty-state" class="card empty-state">
+        <h2>Ready to match a patient</h2>
+        <p>
+          Select a TREC sample patient or paste a clinical note on the left, then click
+          <strong>Match Clinical Trials</strong>. Every eligibility verdict will cite the exact
+          criterion text from ClinicalTrials.gov.
+        </p>
+        <div class="flow-preview">
+          <span>1. Extract Facts</span>
+          <span>→</span>
+          <span>2. Plan Queries</span>
+          <span>→</span>
+          <span>3. Search, Filter &amp; MedCPT Rerank</span>
+          <span>→</span>
+          <span>4. Judge Criteria</span>
+        </div>
+      </section>
+
+      <!-- Ranked trial results -->
+      <section id="results-section" class="hidden">
+        <div class="results-toolbar">
+          <div class="filter-tabs" role="tablist">
+            <button type="button" class="tab active" data-filter="all">
+              All <span id="count-all" class="tab-count">0</span>
+            </button>
+            <button type="button" class="tab" data-filter="possible">
+              Possible <span id="count-possible" class="tab-count">0</span>
+            </button>
+            <button type="button" class="tab" data-filter="not_judged">
+              Not Judged <span id="count-not_judged" class="tab-count">0</span>
+            </button>
+            <button type="button" class="tab" data-filter="ruled_out">
+              Ruled Out <span id="count-ruled_out" class="tab-count">0</span>
+            </button>
+          </div>
+          <button id="toggle-all-btn" type="button" class="btn-secondary">Expand all</button>
+        </div>
+
+        <div id="trials-list" class="trials-list"></div>
+      </section>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

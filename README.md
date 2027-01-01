@@ -73,7 +73,8 @@ python indexing/build_index.py             # 3. build the BM25 and embedding ind
 python retrieval/search.py                 # 4. find trials for a sample patient
 python eval/eval_retrieval.py              # 5. score retrieval against the TREC judgments
 python deploy/run_agent.py 2021-2          # 6. run the agent interactively for one patient
-python eval/evaluate.py retrieval agent agent+filter  # 7. evaluate the agent on TREC 2021
+python deploy/web_app.py                   # 7. launch the local web UI (http://127.0.0.1:8000)
+python eval/evaluate.py retrieval agent agent+filter  # 8. evaluate the agent on TREC 2021
 ```
 
 The scripts find `data/` from their own location, so they work from any directory.
@@ -117,4 +118,6 @@ embedding into memory.
 | `eval/saved_answers.py` | Thread-safe SQLite LLM response cache (`data/llm_cache.db`) for repeatable evals |
 | `eval/results.csv` | Saved agent evaluation scores |
 | `deploy/run_agent.py` | Interactive single-patient CLI runner with persistent LangGraph `SqliteSaver` checkpointing (`data/checkpoints.db`) |
+| `deploy/web_app.py` | FastAPI web UI and SSE streaming API backed by `SqliteSaver` checkpoints |
+| `deploy/static/` | Single-page HTML/CSS/JS clinical workstation frontend served by `deploy/web_app.py` |
 | `data/` | Downloaded zips, SQLite databases, and search indexes (ignored by git except the two scripts) |
